@@ -193,8 +193,8 @@ function SiteRow({ site, now, activity, wake, oldestQueued, open, onToggle, chil
   const stallText = !stalled
     ? null
     : wake && !wake.ok
-      ? `เว็บยังไม่มารับงาน — ปลุกไม่สำเร็จ (${wake.detail}) จะเริ่มในรอบส่งข้อมูลถัดไป ภายใน 1 ชม.`
-      : "เว็บยังไม่มารับงาน — จะเริ่มในรอบส่งข้อมูลถัดไป ภายใน 1 ชม.";
+      ? `ปลุกเว็บไม่สำเร็จ (${wake.detail}) — เว็บจะมารับงานเองเมื่อมีคนเข้าเว็บ หรือในรอบเช็กถัดไป ไม่เกิน 15 นาที`
+      : "เว็บยังไม่มารับงาน — จะมารับเองเมื่อมีคนเข้าเว็บ หรือในรอบเช็กถัดไป ไม่เกิน 15 นาที";
   const inv = site.inventory;
   const offered = inv ? offeredUpdates(inv) : [];
   const majors = offered.filter((u) => u.level === "major").length;

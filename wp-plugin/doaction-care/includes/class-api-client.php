@@ -205,21 +205,30 @@ class DoAction_Care_Api_Client {
 	 * @param WP_REST_Request $request
 	 */
 	public static function verify_portal_request( $request ) {
+		return self::verify_signed(
+			(string) $request->get_header( 'x_da_site' ),
+			(string) $request->get_header( 'x_da_timestamp' ),
+			(string) $request->get_header( 'x_da_nonce' ),
+			(string) $request->get_header( 'x_da_signature' ),
+			(string) $request->get_body()
+		);
+	}
+
+	/** Same check for the wake call that arrives outside the REST API (REST is blocked on some sites). */
+	public static function verify_signed( $site, $ts, $nonce, $sig, $body ) {
 		if ( ! self::is_paired() ) {
 			return false;
 		}
 		$s      = self::get_settings();
 		$secret = self::decrypt_secret( $s['secret_enc'] );
-		$ts     = (string) $request->get_header( 'x_da_timestamp' );
-		$nonce  = (string) $request->get_header( 'x_da_nonce' );
-		$sig    = strtolower( (string) $request->get_header( 'x_da_signature' ) );
+		$sig    = strtolower( $sig );
 		if ( ! $secret || ! ctype_digit( $ts ) || ! preg_match( '/^[0-9a-f]{16,64}$/', $nonce ) || '' === $sig ) {
 			return false;
 		}
-		if ( abs( time() - (int) $ts ) > self::MAX_SKEW || $request->get_header( 'x_da_site' ) !== $s['site_id'] ) {
+		if ( abs( time() - (int) $ts ) > self::MAX_SKEW || $site !== $s['site_id'] ) {
 			return false;
 		}
-		if ( ! hash_equals( self::sign( $secret, $ts, $nonce, $request->get_body() ), $sig ) ) {
+		if ( ! hash_equals( self::sign( $secret, $ts, $nonce, $body ), $sig ) ) {
 			return false;
 		}
 		$key = 'doaction_care_n_' . $nonce;
@@ -267,14 +276,20 @@ class DoAction_Care_Api_Client {
 			if ( ! wp_next_scheduled( DOACTION_CARE_WAKE_HOOK ) ) {
 				wp_schedule_single_event( time() + 15 * MINUTE_IN_SECONDS, DOACTION_CARE_WAKE_HOOK );
 			}
-			// Also let the next page view pick the jobs up (see doaction_care_due_check).
-			if ( false === get_option( DOACTION_CARE_DUE_OPTION ) ) {
-				add_option( DOACTION_CARE_DUE_OPTION, (string) ( time() + DOACTION_CARE_DUE_EVERY ), '', 'yes' );
-			}
-		} else {
-			delete_option( DOACTION_CARE_DUE_OPTION );
 		}
 		return true;
+	}
+
+	/**
+	 * Cheap "anything for me?" call. Returns true when the portal has jobs waiting.
+	 * Sends no site data; the full heartbeat follows only when there is work.
+	 */
+	public static function jobs_waiting() {
+		if ( ! self::is_paired() ) {
+			return false;
+		}
+		$res = self::signed_post( 'ping', array(), 8 );
+		return ! is_wp_error( $res ) && 200 === $res['status'] && ! empty( $res['data']['jobs_waiting'] );
 	}
 
 	private static function record_error( array $s, $message ) {

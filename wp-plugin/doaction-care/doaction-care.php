@@ -3,7 +3,7 @@
  * Plugin Name:       Do Action: Care
  * Plugin URI:        https://doaction.co.th
  * Description:       Connects this site to the do action client portal: reports versions and available updates, runs updates the do action team starts (with checks and automatic rollback), and shows a care summary on the dashboard.
- * Version:           0.5.4
+ * Version:           0.5.5
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            do action
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'DOACTION_CARE_VERSION', '0.5.4' );
+define( 'DOACTION_CARE_VERSION', '0.5.5' );
 define( 'DOACTION_CARE_FILE', __FILE__ );
 if ( ! defined( 'DOACTION_CARE_PORTAL' ) ) {
 	define( 'DOACTION_CARE_PORTAL', 'https://portal.doaction.co.th' );
@@ -58,15 +58,26 @@ function doaction_care_ensure_schedule() {
 }
 add_action( 'init', 'doaction_care_ensure_schedule' );
 
+// Arm the page-view check-in for paired sites (see doaction_care_due_check).
+add_action(
+	'init',
+	static function () {
+		if ( false === get_option( 'doaction_care_due' ) && DoAction_Care_Api_Client::is_paired() ) {
+			add_option( 'doaction_care_due', (string) ( time() + 300 ), '', 'yes' );
+		}
+	}
+);
+
 define( 'DOACTION_CARE_DUE_OPTION', 'doaction_care_due' );
 define( 'DOACTION_CARE_DUE_EVERY', 5 * MINUTE_IN_SECONDS );
 
 /**
- * While the portal has jobs waiting for this site, the next ordinary page view
- * (at most once per 5 minutes) sends a heartbeat and pulls jobs after its
- * response is finished. This works when the portal's wake call is blocked by
- * the site's firewall/CDN and WP-cron's loopback is blocked too. When nothing is
- * waiting the option is absent and this costs one autoloaded option read.
+ * Check-in on ordinary page views: at most once per 5 minutes, after the
+ * visitor's response is finished, ask the portal whether jobs are waiting and
+ * run them if so. This keeps updates starting within minutes even where the
+ * portal's wake call is blocked (firewall, CDN, REST API disabled) and
+ * WP-cron's loopback is blocked too. Costs one autoloaded option read per
+ * request, and one small signed request per 5 minutes of traffic.
  */
 function doaction_care_due_check() {
 	$due = get_option( DOACTION_CARE_DUE_OPTION );
@@ -88,9 +99,52 @@ function doaction_care_due_check() {
 	} else {
 		return; // Can't detach from the visitor's request: leave it to cron.
 	}
-	do_action( DOACTION_CARE_WAKE_HOOK );
+	if ( DoAction_Care_Api_Client::jobs_waiting() ) {
+		do_action( DOACTION_CARE_WAKE_HOOK );
+	}
 }
 add_action( 'shutdown', 'doaction_care_due_check', PHP_INT_MAX );
+
+/** Runs the wake work after the current response has been sent. */
+function doaction_care_run_after_response() {
+	add_action(
+		'shutdown',
+		static function () {
+			ignore_user_abort( true );
+			if ( function_exists( 'fastcgi_finish_request' ) ) {
+				fastcgi_finish_request();
+			} elseif ( function_exists( 'litespeed_finish_request' ) ) {
+				litespeed_finish_request();
+			}
+			do_action( DOACTION_CARE_WAKE_HOOK );
+		},
+		PHP_INT_MAX
+	);
+}
+
+// Wake call outside the REST API: POST /?doaction_care_wake=1 with the same
+// signed headers. Sites that disable or lock the REST API still get woken.
+add_action(
+	'init',
+	static function () {
+		if ( ! isset( $_GET['doaction_care_wake'] ) || 'POST' !== ( isset( $_SERVER['REQUEST_METHOD'] ) ? $_SERVER['REQUEST_METHOD'] : '' ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			return;
+		}
+		$h  = static function ( $name ) {
+			return isset( $_SERVER[ $name ] ) ? sanitize_text_field( wp_unslash( $_SERVER[ $name ] ) ) : '';
+		};
+		$ok = DoAction_Care_Api_Client::verify_signed( $h( 'HTTP_X_DA_SITE' ), $h( 'HTTP_X_DA_TIMESTAMP' ), $h( 'HTTP_X_DA_NONCE' ), $h( 'HTTP_X_DA_SIGNATURE' ), (string) file_get_contents( 'php://input' ) );
+		nocache_headers();
+		status_header( $ok ? 202 : 401 );
+		header( 'Content-Type: application/json; charset=utf-8' );
+		echo $ok ? '{"ok":true}' : '{"ok":false}';
+		if ( $ok ) {
+			doaction_care_run_after_response();
+		}
+		exit;
+	},
+	0
+);
 
 // Health probe used by the runner around updates: answers only to the
 // one-time token it just stored, after every plugin and the theme loaded.
@@ -129,21 +183,7 @@ add_action(
 				'methods'             => 'POST',
 				'permission_callback' => array( 'DoAction_Care_Api_Client', 'verify_portal_request' ),
 				'callback'            => static function () {
-					// Do the work in this request after the reply is sent, instead of
-					// relying on WP-cron's loopback (often blocked by WAFs/CDNs).
-					add_action(
-						'shutdown',
-						static function () {
-							ignore_user_abort( true );
-							if ( function_exists( 'fastcgi_finish_request' ) ) {
-								fastcgi_finish_request();
-							} elseif ( function_exists( 'litespeed_finish_request' ) ) {
-								litespeed_finish_request();
-							}
-							do_action( DOACTION_CARE_WAKE_HOOK );
-						},
-						PHP_INT_MAX
-					);
+					doaction_care_run_after_response();
 					return new WP_REST_Response( array( 'ok' => true ), 202 );
 				},
 			)

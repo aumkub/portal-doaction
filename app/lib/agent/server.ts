@@ -106,6 +106,7 @@ export async function handleAgentRequest(request: Request, env: CloudflareEnv, c
   try {
     if (pathname === "/agent/v1/pair") return await handlePair(request, env);
     if (pathname === "/agent/v1/heartbeat") return await handleHeartbeat(request, env);
+    if (pathname === "/agent/v1/ping") return await handlePing(request, env);
     if (pathname === "/agent/v1/jobs/next") return await handleJobsNext(request, env);
     if (pathname === "/agent/v1/jobs/report") return await handleJobReport(request, env);
     if (pathname === "/agent/v1/ticket") return await handleWidgetTicket(request, env);
@@ -307,6 +308,17 @@ async function widgetData(env: CloudflareEnv, site: SiteRow, now: number) {
     updates_this_month: await db.countSiteJobsSince(site.id, monthStart),
     portal_url: env.APP_URL,
   };
+}
+
+/** Cheap check-in from a page view on the site: is there work waiting? */
+async function handlePing(request: Request, env: CloudflareEnv): Promise<Response> {
+  const auth = await authenticate(request, env);
+  if (auth instanceof Response) return auth;
+  const waiting = !(await env.SESSIONPORTAL.get(CARE_PAUSED_KEY)) && !!(await env.DB
+    .prepare("SELECT 1 FROM site_jobs WHERE site_id = ? AND status = 'queued' AND not_before <= unixepoch() LIMIT 1")
+    .bind(auth.site.id)
+    .first());
+  return signedJson(auth.secret, 200, { ok: true, jobs_waiting: waiting });
 }
 
 async function handleJobsNext(request: Request, env: CloudflareEnv): Promise<Response> {

@@ -65,35 +65,48 @@ export async function wakeSite(env: CloudflareEnv, site: { id: string; secret_en
   try {
     const secret = await decryptSecret(env.SESSION_SECRET, site.secret_enc);
     const body = JSON.stringify({ site_id: site.id });
-    const ts = String(Math.floor(Date.now() / 1000));
-    const nonce = randomHex(16);
-    const url = new URL(homeUrl);
-    // Sites saved as http:// usually 301 to https, and a redirected POST loses its body.
-    url.protocol = "https:";
-    url.searchParams.set("rest_route", "/doaction-care/v1/wake");
-    const headers = {
-      "X-DA-Site": site.id, "X-DA-Timestamp": ts, "X-DA-Nonce": nonce,
-      "X-DA-Signature": await signPayload(secret, ts, nonce, body),
+    // Each attempt needs its own nonce: the site accepts a nonce once.
+    const signed = async () => {
+      const ts = String(Math.floor(Date.now() / 1000));
+      const nonce = randomHex(16);
+      return { "X-DA-Site": site.id, "X-DA-Timestamp": ts, "X-DA-Nonce": nonce, "X-DA-Signature": await signPayload(secret, ts, nonce, body) };
     };
-    const r = env.WAKE_RELAY_URL && env.WAKE_RELAY_SECRET
-      ? await viaRelay(env.WAKE_RELAY_URL, env.WAKE_RELAY_SECRET, url.toString(), headers, body)
-      : await direct(url.toString(), headers, body);
-    let detail = r.status ? `HTTP ${r.status}` : r.error === "timeout" ? "ไม่ตอบใน 25 วินาที" : r.error?.startsWith("relay") ? r.error : "เชื่อมต่อไม่ได้";
-    const ok = r.status >= 200 && r.status < 300;
-    if (!ok && r.status) {
-      // Say who refused: Cloudflare (challenge/WAF on the site's zone) or the site itself.
-      const title = r.body.match(/<title>([^<]{1,80})<\/title>/i)?.[1]?.trim();
-      const code = r.body.match(/"code"\s*:\s*"([\w-]{1,40})"/)?.[1];
-      const by = r.mitigated ? `Cloudflare ${r.mitigated}` : title ?? code;
-      if (by) detail += ` · ${by}`;
+    const base = new URL(homeUrl);
+    // Sites saved as http:// usually 301 to https, and a redirected POST loses its body.
+    base.protocol = "https:";
+    const rest = new URL(base); rest.searchParams.set("rest_route", "/doaction-care/v1/wake");
+    const plain = new URL(base); plain.searchParams.set("doaction_care_wake", "1");
+    const relay = env.WAKE_RELAY_URL && env.WAKE_RELAY_SECRET ? { url: env.WAKE_RELAY_URL, secret: env.WAKE_RELAY_SECRET } : null;
+
+    // Sites block different things (REST API off, firewalls refusing Workers),
+    // so try each way in turn and stop at the first that gets through.
+    const routes: { name: string; go: () => Promise<WakeResult> }[] = [
+      { name: "REST", go: async () => direct(rest.toString(), await signed(), body) },
+      { name: "ตรง", go: async () => direct(plain.toString(), await signed(), body) },
+      ...(relay ? [{ name: "relay", go: async () => viaRelay(relay.url, relay.secret, rest.toString(), await signed(), body) }] : []),
+    ];
+    const tried: string[] = [];
+    for (const route of routes) {
+      const r = await route.go().catch((e): WakeResult => ({ status: 0, mitigated: null, body: "", error: e instanceof Error && e.name === "TimeoutError" ? "timeout" : "connect" }));
+      // Only the plugin answers 202; a 200 is just the site's home page (older plugin, no handler).
+      if (r.status === 202) {
+        await recordWake(env, site.id, true, `HTTP ${r.status} (${route.name})`);
+        return true;
+      }
+      let detail = r.status ? `HTTP ${r.status}` : r.error === "timeout" ? "ไม่ตอบ" : r.error?.startsWith("relay") ? r.error : "เชื่อมต่อไม่ได้";
+      if (r.status) {
+        // Say who refused: Cloudflare (challenge/WAF on the site's zone) or the site itself.
+        const title = r.body.match(/<title>([^<]{1,60})<\/title>/i)?.[1]?.trim();
+        const code = r.body.match(/"code"\s*:\s*"([\w-]{1,40})"/)?.[1];
+        const by = r.mitigated ? `Cloudflare ${r.mitigated}` : title ?? code;
+        if (by) detail += ` ${by}`;
+      }
+      tried.push(`${route.name}: ${detail}`);
     }
-    if (env.WAKE_RELAY_URL) detail += " (ผ่าน relay)";
-    await recordWake(env, site.id, ok, detail);
-    return ok;
+    await recordWake(env, site.id, false, tried.join(" · ").slice(0, 300));
+    return false;
   } catch (e) {
-    const why = e instanceof Error && e.name === "TimeoutError" ? "ไม่ตอบใน 25 วินาที" : "เชื่อมต่อไม่ได้";
-    const msg = e instanceof Error ? e.message.slice(0, 120) : "";
-    await recordWake(env, site.id, false, `${why}${env.WAKE_RELAY_URL ? " (ผ่าน relay)" : ""}${msg ? ` · ${msg}` : ""}`);
+    await recordWake(env, site.id, false, `เชื่อมต่อไม่ได้${e instanceof Error ? ` · ${e.message.slice(0, 120)}` : ""}`);
     return false;
   }
 }
@@ -104,7 +117,7 @@ async function direct(url: string, headers: Record<string, string>, body: string
   const res = await fetch(url, {
     method: "POST", redirect: "manual",
     headers: { "Content-Type": "application/json", ...headers },
-    body, signal: AbortSignal.timeout(25_000),
+    body, signal: AbortSignal.timeout(12_000),
   });
   const text = res.ok ? "" : (await res.text().catch(() => "")).slice(0, 2000);
   return { status: res.status, mitigated: res.headers.get("cf-mitigated"), body: text };
