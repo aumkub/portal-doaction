@@ -41,6 +41,15 @@ class DoAction_Care_Runner {
 		if ( function_exists( 'set_time_limit' ) ) {
 			@set_time_limit( 600 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 		}
+		// WordPress also copies the old version to wp-content/upgrade-temp-backup before
+		// replacing it. Where that folder isn't writable every update fails with "Could
+		// not move the old version to the upgrade-temp-backup directory". Our own zip
+		// backup and restore already cover this, so skip WordPress's copy for our runs.
+		$skip_temp_backup = static function ( $options ) {
+			unset( $options['hook_extra']['temp_backup'] );
+			return $options;
+		};
+		add_filter( 'upgrader_package_options', $skip_temp_backup );
 		$started      = time();
 		$ran          = 0;
 		$self_updated = false;
@@ -94,6 +103,7 @@ class DoAction_Care_Runner {
 				}
 			}
 		} finally {
+			remove_filter( 'upgrader_package_options', $skip_temp_backup );
 			delete_transient( self::LOCK );
 			WP_Upgrader::release_lock( 'auto_updater' );
 		}
