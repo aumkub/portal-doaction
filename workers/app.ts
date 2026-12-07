@@ -5,6 +5,7 @@ import { handleAgentRequest, isAgentPath } from "~/lib/agent/server";
 import { createDB } from "~/lib/db.server";
 import { JOB_STALE_AFTER_S } from "~/lib/agent/jobs.server";
 import { listTemporaryAttachmentKeys } from "~/lib/attachments.server";
+import { purgeTelegramTokens } from "~/lib/telegram-2fa.server";
 import { flushHeldTicketEmails, runDailyEmailAlerts } from "~/lib/email-alerts.server";
 
 // AppLoadContext is augmented in app/types/cloudflare.d.ts
@@ -59,6 +60,7 @@ export default {
     ctx.waitUntil(createDB(env.DB).failStaleSiteJobs(now - JOB_STALE_AFTER_S));
     ctx.waitUntil(createDB(env.DB).expireUnclaimedSiteJobs(now - 86400));
     ctx.waitUntil(sweepTemporaryAttachments(env));
+    ctx.waitUntil(purgeTelegramTokens(env));
     ctx.waitUntil(env.DB.batch([
       env.DB.prepare("DELETE FROM sso_tokens WHERE expires_at < ?").bind(now),
       env.DB.prepare("DELETE FROM agent_nonces WHERE expires_at < ?").bind(now),

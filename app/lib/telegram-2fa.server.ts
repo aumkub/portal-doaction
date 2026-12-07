@@ -100,13 +100,15 @@ export async function telegramLinkUrl(request: Request, env: CloudflareEnv, user
   const bot = await getBotUsername(env);
   if (!bot || !(await ensureWebhook(env, new URL(request.url).origin))) return null;
   const code = generateId(24).replace(/[^A-Za-z0-9]/g, "").slice(0, 24);
-  await env.SESSIONPORTAL.put(`tg-start:${code}`, userId, { expirationTtl: LINK_TTL });
-  await env.SESSIONPORTAL.put(`tg-link:${userId}`, "1", { expirationTtl: LINK_TTL });
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.prepare("INSERT INTO telegram_tokens (id, kind, user_id, created_at, expires_at) VALUES (?, 'link', ?, ?, ?)")
+    .bind(code, userId, now, now + LINK_TTL).run();
   return `https://t.me/${bot}?start=${code}`;
 }
 
 export async function hasPendingTelegramLink(env: CloudflareEnv, userId: string): Promise<boolean> {
-  return Boolean(await env.SESSIONPORTAL.get(`tg-link:${userId}`));
+  return Boolean(await env.DB.prepare("SELECT 1 FROM telegram_tokens WHERE user_id = ? AND kind = 'link' AND status = 'pending' AND expires_at > unixepoch() LIMIT 1")
+    .bind(userId).first());
 }
 
 export async function unlinkTelegram(env: CloudflareEnv, userId: string): Promise<void> {
@@ -115,73 +117,83 @@ export async function unlinkTelegram(env: CloudflareEnv, userId: string): Promis
 
 // ── Login approval ─────────────────────────────────────────────────────────
 
-type ApprovalState = { status: "pending" | "approved"; nonce: string; sentAt: number };
 type ApprovalRequest = { token: string; userId: string; ip: string; ua: string; at: number };
 
-/** Sends the approve button for a pending login challenge. */
+/** Sends the approve buttons for a pending login challenge. */
 export async function sendLoginApproval(opts: {
   request: Request; env: CloudflareEnv; challengeToken: string; userId: string;
 }): Promise<string | null> {
   const { request, env, challengeToken, userId } = opts;
   const chatId = await getTelegramChatId(env, userId);
   if (!chatId) return "บัญชีนี้ยังไม่ได้เชื่อม Telegram";
-  const stateKey = `2fa-tg:${challengeToken}`;
-  const prev = await env.SESSIONPORTAL.get<ApprovalState>(stateKey, "json");
   const now = Math.floor(Date.now() / 1000);
-  if (prev && now - prev.sentAt < RESEND_AFTER_S) return null; // already sent a moment ago
+  const recent = await env.DB.prepare("SELECT 1 FROM telegram_tokens WHERE challenge_token = ? AND kind = 'approve' AND created_at > ? LIMIT 1")
+    .bind(challengeToken, now - RESEND_AFTER_S).first();
+  if (recent) return null; // already sent a moment ago
 
   const nonce = generateId(32);
   const ip = request.headers.get("CF-Connecting-IP") ?? "";
   const ua = (request.headers.get("User-Agent") ?? "").slice(0, 160);
+  // Stored before sending, so a tap that arrives instantly finds it.
+  await env.DB.batch([
+    env.DB.prepare("UPDATE telegram_tokens SET status = 'superseded' WHERE challenge_token = ? AND kind = 'approve' AND status = 'pending'").bind(challengeToken),
+    env.DB.prepare("INSERT INTO telegram_tokens (id, kind, user_id, challenge_token, ip, ua, created_at, expires_at) VALUES (?, 'approve', ?, ?, ?, ?, ?, ?)")
+      .bind(nonce, userId, challengeToken, ip, ua, now, now + APPROVE_TTL),
+  ]);
   const when = new Date(now * 1000).toLocaleString("th-TH", { timeZone: "Asia/Bangkok" });
   const url = `${new URL(request.url).origin}/login/2fa/approve?n=${nonce}`;
   const webhook = await ensureWebhook(env, new URL(request.url).origin);
-  const device = deviceLabel(ua);
   const err = await send(
     env,
     chatId,
-    `มีการเข้าสู่ระบบ do action portal\n${when} · ${device} · IP ${ip || "-"}\n\nเป็นคุณไหม? (ใช้ได้ 5 นาที)`,
+    `มีการเข้าสู่ระบบ do action portal\n${when} · ${deviceLabel(ua)} · IP ${ip || "-"}\n\nเป็นคุณไหม? (ใช้ได้ 5 นาที)`,
     webhook
       ? [[{ text: "✅ อนุมัติ", callback_data: `ok:${nonce}` }, { text: "ไม่ใช่ฉัน", callback_data: `no:${nonce}` }]]
       : { text: "✅ ยืนยันการเข้าสู่ระบบ", url },
   );
-  if (err) return err;
-  await env.SESSIONPORTAL.put(`2fa-tga:${nonce}`, JSON.stringify({ token: challengeToken, userId, ip, ua, at: now } satisfies ApprovalRequest), { expirationTtl: APPROVE_TTL });
-  await env.SESSIONPORTAL.put(stateKey, JSON.stringify({ status: "pending", nonce, sentAt: now } satisfies ApprovalState), { expirationTtl: APPROVE_TTL });
-  if (prev?.nonce) await env.SESSIONPORTAL.delete(`2fa-tga:${prev.nonce}`);
-  return null;
+  if (err) await env.DB.prepare("DELETE FROM telegram_tokens WHERE id = ?").bind(nonce).run();
+  return err;
 }
 
+/** A pending (not yet answered, not expired) approval request. */
 export async function getApprovalRequest(env: CloudflareEnv, nonce: string): Promise<ApprovalRequest | null> {
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(nonce)) return null;
-  return env.SESSIONPORTAL.get<ApprovalRequest>(`2fa-tga:${nonce}`, "json");
+  const r = await env.DB.prepare(
+    "SELECT challenge_token, user_id, ip, ua, created_at FROM telegram_tokens WHERE id = ? AND kind = 'approve' AND status = 'pending' AND expires_at > unixepoch()"
+  ).bind(nonce).first<{ challenge_token: string; user_id: string; ip: string | null; ua: string | null; created_at: number }>();
+  return r ? { token: r.challenge_token, userId: r.user_id, ip: r.ip ?? "", ua: r.ua ?? "", at: r.created_at } : null;
 }
 
-/** POST from the approve page. One use per link. */
+/** Tap in Telegram or POST on the approve page. One use per request. */
 export async function approveLogin(env: CloudflareEnv, nonce: string): Promise<boolean> {
-  const req = await getApprovalRequest(env, nonce);
-  if (!req) return false;
-  await env.SESSIONPORTAL.delete(`2fa-tga:${nonce}`);
-  const stateKey = `2fa-tg:${req.token}`;
-  const state = await env.SESSIONPORTAL.get<ApprovalState>(stateKey, "json");
-  if (!state || state.nonce !== nonce) return false; // superseded by a newer request
-  await env.SESSIONPORTAL.put(stateKey, JSON.stringify({ ...state, status: "approved" }), { expirationTtl: APPROVE_TTL });
-  // Remembered so reopening the link, a reload or a double tap shows "approved", not "expired".
-  await env.SESSIONPORTAL.put(`2fa-tgd:${nonce}`, "1", { expirationTtl: APPROVE_TTL });
-  return true;
+  const r = await env.DB.prepare(
+    "UPDATE telegram_tokens SET status = 'approved' WHERE id = ? AND kind = 'approve' AND status = 'pending' AND expires_at > unixepoch() RETURNING id"
+  ).bind(nonce).first();
+  return Boolean(r);
 }
 
+export async function denyLogin(env: CloudflareEnv, nonce: string): Promise<void> {
+  await env.DB.prepare("UPDATE telegram_tokens SET status = 'denied' WHERE id = ? AND kind = 'approve' AND status = 'pending'").bind(nonce).run();
+}
+
+/** Reopening the link, a reload or a double tap shows "approved", not "expired". */
 export async function wasApproved(env: CloudflareEnv, nonce: string): Promise<boolean> {
-  return /^[A-Za-z0-9_-]{16,64}$/.test(nonce) && Boolean(await env.SESSIONPORTAL.get(`2fa-tgd:${nonce}`));
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(nonce)) return false;
+  return Boolean(await env.DB.prepare("SELECT 1 FROM telegram_tokens WHERE id = ? AND status IN ('approved', 'used') AND created_at > unixepoch() - 3600")
+    .bind(nonce).first());
 }
 
 /** Whether the pending challenge was approved in Telegram; consumes the approval. */
 export async function takeApproval(env: CloudflareEnv, challengeToken: string): Promise<boolean> {
-  const stateKey = `2fa-tg:${challengeToken}`;
-  const state = await env.SESSIONPORTAL.get<ApprovalState>(stateKey, "json");
-  if (state?.status !== "approved") return false;
-  await env.SESSIONPORTAL.delete(stateKey);
-  return true;
+  const r = await env.DB.prepare(
+    "UPDATE telegram_tokens SET status = 'used' WHERE challenge_token = ? AND kind = 'approve' AND status = 'approved' RETURNING id"
+  ).bind(challengeToken).first();
+  return Boolean(r);
+}
+
+/** Drops answered or expired rows (run from the scheduled handler). */
+export async function purgeTelegramTokens(env: CloudflareEnv): Promise<void> {
+  await env.DB.prepare("DELETE FROM telegram_tokens WHERE expires_at < unixepoch() - 86400").run();
 }
 
 // ── Remembered devices (30 days without asking for 2FA) ────────────────────
@@ -242,10 +254,11 @@ export async function handleTelegramWebhook(request: Request, env: CloudflareEnv
   const msg = update?.message;
   const start = msg?.text?.match(/^\/start\s+([A-Za-z0-9]{12,40})$/);
   if (msg?.chat?.id && msg.chat.type === "private" && start) {
-    const userId = await env.SESSIONPORTAL.get(`tg-start:${start[1]}`);
+    const row = await env.DB.prepare(
+      "UPDATE telegram_tokens SET status = 'used' WHERE id = ? AND kind = 'link' AND status = 'pending' AND expires_at > unixepoch() RETURNING user_id"
+    ).bind(start[1]).first<{ user_id: string }>();
+    const userId = row?.user_id;
     if (userId) {
-      await env.SESSIONPORTAL.delete(`tg-start:${start[1]}`);
-      await env.SESSIONPORTAL.delete(`tg-link:${userId}`);
       await env.DB.prepare("UPDATE users SET telegram_chat_id = ?, updated_at = unixepoch() WHERE id = ?").bind(String(msg.chat.id), userId).run();
       await send(env, String(msg.chat.id), "เชื่อม Telegram กับ do action portal แล้ว ✅\nต่อไปตอนเข้าสู่ระบบ กด \"อนุมัติ\" ในแชตนี้ได้เลย");
     } else {
@@ -275,7 +288,7 @@ export async function handleTelegramWebhook(request: Request, env: CloudflareEnv
       await answer("อนุมัติแล้ว");
       await edit(`${cq.message?.text?.split("\n\n")[0] ?? "การเข้าสู่ระบบ"}\n\n✅ อนุมัติแล้ว`);
     } else {
-      await env.SESSIONPORTAL.delete(`2fa-tga:${m[2]}`);
+      await denyLogin(env, m[2]);
       await answer("ปฏิเสธแล้ว");
       await edit(`${cq.message?.text?.split("\n\n")[0] ?? "การเข้าสู่ระบบ"}\n\n⛔ ปฏิเสธแล้ว — ถ้าไม่ใช่คุณ ควรเปลี่ยนรหัสผ่านอีเมล`);
     }
