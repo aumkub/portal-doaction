@@ -48,6 +48,16 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     env.SESSIONPORTAL.get(CARE_PAUSED_KEY),
   ]);
   const paused = Boolean(pausedRaw);
+  // Why recent jobs failed or rolled back, shown on the board without opening each log.
+  const badIds = jobs.filter((j) => (j.status === "failed" || j.status === "rolled_back") && (j.finished_at ?? 0) > now - 86400).slice(0, 60).map((j) => j.id);
+  const reasons: Record<string, string> = {};
+  if (badIds.length) {
+    const { results } = await env.DB
+      .prepare(`SELECT id, log FROM site_jobs WHERE id IN (${badIds.map(() => "?").join(",")})`)
+      .bind(...badIds)
+      .all<{ id: string; log: string | null }>();
+    for (const r of results) reasons[r.id] = jobReason(r.log);
+  }
   const waiting = [...new Set(jobs.filter((j) => j.status === "queued" && j.not_before <= now).map((j) => j.site_id))];
   const wakes = Object.fromEntries(await Promise.all(waiting.map(async (id) => [id, await lastWake(env, id)] as const)));
   // Clients and in-house records with no connected site yet (plugin not installed or paired).
@@ -57,7 +67,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     unconnected = unconnected.filter((c) => assigned.has(c.id));
   }
   return {
-    sites, jobs, paused, now, wakes, canManage: user.role === "admin",
+    sites, jobs, paused, now, wakes, reasons, canManage: user.role === "admin",
     unconnected: unconnected.map((c) => ({ ...c, expired: clientSupportExpired(c) })),
   };
 }
@@ -284,8 +294,20 @@ function SiteRow({ site, now, activity, wake, oldestQueued, open, onToggle, chil
   );
 }
 
+/** One short line saying why a job did not go through, taken from its log. */
+function jobReason(log: string | null): string {
+  const lines = (log ?? "").split(/\r?\n|\\n/).map((l) => l.replace(/^\d\d:\d\d:\d\d\s+/, "").replace(/&#8230;/g, "…").trim()).filter(Boolean);
+  const upgrader = lines.find((l) => l.startsWith("upgrader:"));
+  if (upgrader) {
+    const parts = upgrader.slice(9).split("|").map((x) => x.trim()).filter(Boolean);
+    return (parts[parts.length - 1] ?? "").slice(0, 160);
+  }
+  const hit = lines.find((l) => /เว็บพังหลังอัปเดต|เว็บมีปัญหาอยู่แล้ว|ไม่อัปเดต:|สำรองไฟล์.*ไม่สำเร็จ|ไม่ได้รับผล|ข้อผิดพลาด|อัปเดตไม่สำเร็จ|ไม่พบ|หยุดคิว|ปิดการแก้ไขไฟล์/.test(l));
+  return (hit ?? lines[lines.length - 1] ?? "").slice(0, 160);
+}
+
 export default function AdminSitesPage() {
-  const { sites, jobs, paused, now, wakes, canManage, unconnected } = useLoaderData<typeof loader>();
+  const { sites, jobs, paused, now, wakes, reasons, canManage, unconnected } = useLoaderData<typeof loader>();
   const [searchParams] = useSearchParams();
   const initial = searchParams.get("filter") as Filter | null;
   const [filter, setFilter] = useState<Filter>(initial && FILTERS.includes(initial) ? initial : "all");
@@ -407,6 +429,8 @@ export default function AdminSitesPage() {
         </div>
       )}
 
+      <UpdateBoard sites={sites} jobs={jobs} now={now} reasons={reasons} wakes={wakes} onOpen={(id) => { setFilter("all"); setQuery(""); setOpenId(id); }} />
+
       {sites.length === 0 ? (
         <div className="rounded-[20px] border border-line bg-white p-6 text-sm text-ink-soft">
           เชื่อมเว็บไซต์ได้จากหน้ารายละเอียดลูกค้า → การ์ด “เว็บไซต์ที่เชื่อมต่อ” → ปุ่ม “เชื่อมเว็บไซต์”{" "}
@@ -518,5 +542,122 @@ function Stat({ label, value, unit, sub, warn, live }: { label: string; value: n
       </p>
       {sub && <p className="text-[11px] text-faint-ink">{sub}</p>}
     </div>
+  );
+}
+
+type BoardJob = { id: string; site_id: string; name: string; status: string; from_version: string | null; to_version: string | null; result_version: string | null; created_at: number; finished_at: number | null; not_before: number };
+
+const JOB_MARK: Record<string, { icon: string; cls: string; label: string }> = {
+  running: { icon: "", cls: "text-ink", label: "กำลังอัปเดต" },
+  queued: { icon: "○", cls: "text-muted-ink", label: "รอคิว" },
+  succeeded: { icon: "✓", cls: "text-emerald-700", label: "สำเร็จ" },
+  rolled_back: { icon: "↺", cls: "text-[#B4541A]", label: "พัง ย้อนกลับแล้ว" },
+  failed: { icon: "✕", cls: "text-destructive", label: "ไม่สำเร็จ" },
+  cancelled: { icon: "–", cls: "text-faint-ink", label: "ยกเลิก" },
+};
+
+function since(now: number, t: number): string {
+  const d = Math.max(0, now - t);
+  return d < 60 ? "เมื่อสักครู่" : d < 3600 ? `${Math.floor(d / 60)} นาทีที่แล้ว` : `${Math.floor(d / 3600)} ชม.ที่แล้ว`;
+}
+
+/**
+ * What is being updated right now and what the last day's updates did, per
+ * site, readable without opening each site's row.
+ */
+function UpdateBoard({ sites, jobs, now, reasons, wakes, onOpen }: {
+  sites: { id: string; site_url: string }[]; jobs: BoardJob[]; now: number;
+  reasons: Record<string, string>; wakes: Record<string, { ok: boolean; detail: string } | null>; onOpen: (id: string) => void;
+}) {
+  const blocks = sites.map((site) => {
+    const mine = jobs.filter((j) => j.site_id === site.id && (j.status === "running" || j.status === "queued" || (j.finished_at ?? 0) > now - 86400));
+    if (mine.length === 0) return null;
+    const n = (st: string) => mine.filter((j) => j.status === st).length;
+    const running = mine.find((j) => j.status === "running") ?? null;
+    const queued = mine.filter((j) => j.status === "queued");
+    const due = queued.filter((j) => j.not_before <= now).length;
+    const finished = mine.filter((j) => j.finished_at).sort((a, b) => (b.finished_at ?? 0) - (a.finished_at ?? 0));
+    const active = Boolean(running) || due > 0;
+    const bad = n("failed") + n("rolled_back");
+    return { site, mine, running, queued, due, finished, active, bad, ok: n("succeeded"), rolled: n("rolled_back"), failed: n("failed"), last: finished[0]?.finished_at ?? 0 };
+  }).filter((b): b is NonNullable<typeof b> => b !== null)
+    .sort((a, b) => Number(b.active) - Number(a.active) || b.last - a.last);
+  if (blocks.length === 0) return null;
+
+  return (
+    <section className="space-y-2">
+      <h2 className="flex items-center gap-2 px-1 text-[15px] font-bold text-ink">
+        การอัปเดตล่าสุด <span className="text-xs font-normal text-muted-ink">24 ชม. ที่ผ่านมา</span>
+      </h2>
+      <div className="grid gap-3 lg:grid-cols-2">
+        {blocks.map((b) => {
+          const host = new URL(b.site.site_url).host;
+          const total = b.mine.filter((j) => j.status !== "cancelled").length;
+          const done = b.ok + b.rolled + b.failed;
+          const wake = wakes[b.site.id];
+          const waitingOnly = !b.running && b.due > 0;
+          const order = ["running", "failed", "rolled_back", "queued", "succeeded", "cancelled"];
+          const items = b.mine.slice().sort((x, y) => order.indexOf(x.status) - order.indexOf(y.status) || (y.finished_at ?? 0) - (x.finished_at ?? 0));
+          return (
+            <div key={b.site.id} className={`rounded-[16px] border bg-white ${b.active ? "border-brand-yellow-deep/60" : b.bad ? "border-[#F6D3B0]" : "border-line"}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3">
+                <button type="button" onClick={() => onOpen(b.site.id)} className="min-w-0 truncate text-left text-sm font-semibold text-ink hover:underline">{host}</button>
+                <span className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${b.running ? "bg-brand-yellow text-ink" : waitingOnly ? "bg-[#ECEAE3] text-ink-soft" : b.bad ? "bg-[#FFF7EE] text-[#B4541A]" : "bg-emerald-50 text-emerald-700"}`}>
+                  {b.running ? "กำลังอัปเดต" : waitingOnly ? "รอเว็บมารับงาน" : b.bad ? "เสร็จ มีรายการไม่ผ่าน" : "เสร็จแล้ว"}
+                </span>
+              </div>
+              <div className="px-4 pb-1 pt-1.5 text-xs text-muted-ink">
+                <span className="text-emerald-700">✓ {b.ok} สำเร็จ</span>
+                {b.rolled > 0 && <span className="text-[#B4541A]"> · ↺ {b.rolled} ย้อนกลับ</span>}
+                {b.failed > 0 && <span className="text-destructive"> · ✕ {b.failed} ไม่สำเร็จ</span>}
+                {b.queued.length > 0 && <span> · ○ {b.queued.length} รอคิว</span>}
+                {b.last > 0 && <span> · {since(now, b.last)}</span>}
+              </div>
+              {b.active && (
+                <div className="flex items-center gap-2 px-4 pb-2">
+                  <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-ink/10">
+                    <span className="block h-full rounded-full bg-brand-yellow-deep transition-[width] duration-500" style={{ width: `${total ? (done / total) * 100 : 0}%` }} />
+                  </span>
+                  <span className="shrink-0 text-[11px] tabular-nums text-muted-ink">{done}/{total}</span>
+                </div>
+              )}
+              {waitingOnly && (
+                <p className="px-4 pb-2 text-[11px] text-[#B4541A]">
+                  {wake && !wake.ok ? `ปลุกไม่ถึงเว็บ (${wake.detail}) — ` : ""}เว็บจะมารับงานเองเมื่อมีคนเข้าเว็บ หรือไม่เกิน 15 นาที
+                </p>
+              )}
+              <details className="group border-t border-line-soft" open={b.active || b.bad > 0}>
+                <summary className="cursor-pointer list-none px-4 py-2 text-[11px] font-semibold text-muted-ink hover:text-ink">
+                  <span className="group-open:hidden">ดูรายการ ({b.mine.length})</span>
+                  <span className="hidden group-open:inline">ซ่อนรายการ</span>
+                </summary>
+                <ul className="max-h-64 divide-y divide-line-soft overflow-y-auto border-t border-line-soft">
+                  {items.map((j) => {
+                    const m = JOB_MARK[j.status] ?? JOB_MARK.queued;
+                    const isBad = j.status === "failed" || j.status === "rolled_back";
+                    return (
+                      <li key={j.id} className="px-4 py-1.5 text-xs">
+                        <div className="flex items-center gap-2">
+                          <span className={`flex w-4 shrink-0 justify-center font-bold ${m.cls}`} title={m.label}>
+                            {j.status === "running" ? <span className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-ink/20 border-t-ink" aria-hidden="true" /> : m.icon}
+                          </span>
+                          <span className={`min-w-0 flex-1 truncate ${j.status === "cancelled" ? "text-faint-ink line-through" : "text-ink"}`}>{j.name}</span>
+                          <span className="shrink-0 tabular-nums text-muted-ink">
+                            {j.from_version ?? ""}{j.status === "succeeded" ? <> → <b className="text-ink">{j.result_version ?? j.to_version}</b></> : j.to_version ? ` → ${j.to_version}` : ""}
+                          </span>
+                        </div>
+                        {isBad && (
+                          <p className={`ml-6 mt-0.5 ${m.cls}`}>{m.label}{reasons[j.id] ? `: ${reasons[j.id]}` : ""}</p>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </details>
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }
