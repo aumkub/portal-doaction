@@ -364,9 +364,9 @@ class DoAction_Care_Runner {
 	 * A plugin and its add-ons (grouped by the portal, parent first): back up all,
 	 * update all, check the site once, and if the site broke restore all of them.
 	 * An add-on built for the new parent (or the reverse) breaks the site when only
-	 * one side is updated, so they are never checked half-way. A member that can't
-	 * be backed up or updated (e.g. an expired licence) is put back and skipped;
-	 * the final check decides whether the others can stay without it.
+	 * one side is updated, so they are never checked half-way, and if any member
+	 * can't be backed up or updated (e.g. an expired licence) the whole family
+	 * stays as it was. Jobs outside the family still run.
 	 *
 	 * @param array<int,array<string,mixed>> $jobs
 	 * @return array<string,array{status:string,version:?string}> by job id
@@ -432,18 +432,12 @@ class DoAction_Care_Runner {
 			foreach ( $items as $k => $i ) {
 				$zip = $this->backup( $i['target'] );
 				if ( ! $zip ) {
-					$this->note( 'สำรองไฟล์ ' . $i['name'] . ' ไม่สำเร็จ (หรือพื้นที่ดิสก์ไม่พอ) — ข้ามตัวนี้' );
-					$out[ $i['id'] ] = $this->result( 'failed' );
-					unset( $items[ $k ] );
-					continue;
+					$this->note( 'สำรองไฟล์ ' . $i['name'] . ' ไม่สำเร็จ (หรือพื้นที่ดิสก์ไม่พอ) — ไม่ได้อัปเดตทั้งชุด' );
+					return $this->fill( $jobs, $out, 'failed' );
 				}
 				$items[ $k ]['zip'] = $zip;
 			}
-			$items = array_values( $items );
-			if ( ! $items ) {
-				return $out;
-			}
-			$this->note( 'สำรองไฟล์เดิมไว้แล้ว' );
+			$this->note( 'สำรองไฟล์เดิมทั้งชุดไว้แล้ว' );
 			update_option(
 				self::PENDING,
 				array(
@@ -461,40 +455,52 @@ class DoAction_Care_Runner {
 				false
 			);
 
+			// One bulk run: upgrading members one by one refreshes the update list
+			// after the parent, which drops premium add-ons' offers ("already the
+			// latest version") and leaves the new parent with old add-ons.
+			try {
+				$skin     = new Automatic_Upgrader_Skin();
+				$upgrader = new Plugin_Upgrader( $skin );
+				$results  = $upgrader->bulk_upgrade( wp_list_pluck( $items, 'file' ) );
+			} catch ( Throwable $e ) {
+				$results = new WP_Error( 'doaction_care_exception', $e->getMessage() );
+			}
+			$this->clear_maintenance();
 			foreach ( $items as $i ) {
-				try {
-					$skin     = new Automatic_Upgrader_Skin();
-					$upgrader = new Plugin_Upgrader( $skin );
-					$ok       = $upgrader->upgrade( $i['file'] );
-					$this->note_skin( $skin, $ok );
-				} catch ( Throwable $e ) {
-					$ok = new WP_Error( 'doaction_care_exception', $e->getMessage() );
-				}
-				$this->clear_maintenance();
 				self::reactivate( $i );
-				if ( true !== $ok || is_wp_error( $ok ) ) {
-					$this->note( 'อัปเดต ' . $i['name'] . ' ไม่สำเร็จ: ' . ( is_wp_error( $ok ) ? $ok->get_error_message() : 'upgrader คืนค่า ' . var_export( $ok, true ) ) . ' — ข้ามตัวนี้' ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export
-					$back = self::restore_files( $i['zip'], $i['target'] );
-					self::reactivate( $i );
-					$out[ $i['id'] ] = $this->result( $back ? 'rolled_back' : 'failed', $i['from'] );
+			}
+			wp_clean_plugins_cache( true );
+			$now     = get_plugins();
+			$updated = true;
+			foreach ( $items as $i ) {
+				$ok = is_array( $results ) && isset( $results[ $i['file'] ] ) ? $results[ $i['file'] ] : $results;
+				// bulk_upgrade reports true for a plugin it found nothing to do for; the version tells.
+				if ( $ok && ! is_wp_error( $ok ) && ( $now[ $i['file'] ]['Version'] ?? $i['from'] ) === $i['from'] ) {
+					$ok = new WP_Error( 'doaction_care_unchanged', 'เวอร์ชันยังเป็น ' . $i['from'] );
+				}
+				if ( ! $ok || is_wp_error( $ok ) ) {
+					$this->note_skin( $skin, false );
+					$this->note( 'อัปเดต ' . $i['name'] . ' ไม่สำเร็จ' . ( is_wp_error( $ok ) ? ': ' . $ok->get_error_message() : '' ) . ' — ไม่อัปเดตทั้งชุด' );
+					$updated = false;
+					break;
 				}
 			}
 
-			$this->settle_all( $items );
-			$after = $this->check_site();
-			if ( $after['ok'] ) {
-				wp_clean_plugins_cache( true );
-				$now = get_plugins();
-				$this->note( 'ตรวจหลังอัปเดตทั้งชุด: ' . $after['detail'] . ' — เว็บปกติ' );
-				foreach ( $items as $i ) {
-					if ( ! isset( $out[ $i['id'] ] ) ) {
+			if ( $updated ) {
+				$this->settle_all( $items );
+				$after = $this->check_site();
+				if ( $after['ok'] ) {
+					wp_clean_plugins_cache( true );
+					$now = get_plugins();
+					$this->note( 'ตรวจหลังอัปเดตทั้งชุด: ' . $after['detail'] . ' — สำเร็จ' );
+					foreach ( $items as $i ) {
 						$out[ $i['id'] ] = $this->result( 'succeeded', isset( $now[ $i['file'] ] ) ? (string) $now[ $i['file'] ]['Version'] : null );
 					}
+					delete_option( self::PENDING );
+					return $out;
 				}
-				delete_option( self::PENDING );
-				return $out;
+				$this->note( 'เว็บพังหลังอัปเดตชุด: ' . $after['detail'] );
 			}
-			$this->note( 'เว็บพังหลังอัปเดตชุด: ' . $after['detail'] );
 
 			// Put every member back, add-ons first.
 			$restored = true;
