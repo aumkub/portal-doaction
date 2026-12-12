@@ -6,7 +6,7 @@
 // (~/.config/doaction-care/signing.key); the plugin ships the public key.
 import { execFileSync } from "node:child_process";
 import { createHash, createPrivateKey, sign } from "node:crypto";
-import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -22,6 +22,13 @@ const version = field("Version");
 if (!version || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error("plugin Version header missing");
 if (!header.includes(`define( 'DOACTION_CARE_VERSION', '${version}' )`)) throw new Error("DOACTION_CARE_VERSION does not match the header");
 
+// Read the key first: without it nothing is built, uploaded or overwritten.
+if (!existsSync(keyPath)) {
+  console.error(`No signing key at ${keyPath}. Release from the machine that holds it, or copy it there (never via git or chat).`);
+  process.exit(1);
+}
+const key = createPrivateKey(readFileSync(keyPath));
+
 const out = mkdtempSync(join(tmpdir(), "dacare-"));
 const file = `doaction-care-${version}.zip`;
 const zipPath = join(out, file);
@@ -30,7 +37,6 @@ const zip = readFileSync(zipPath);
 // Keep a copy in git for manual installs.
 copyFileSync(zipPath, join(pluginDir, "doaction-care.zip"));
 
-const key = createPrivateKey(readFileSync(keyPath));
 const sha256 = createHash("sha256").update(zip).digest("hex");
 const signature = sign(null, zip, key).toString("base64");
 // Binds the version to these exact bytes, so an old signed zip cannot be
