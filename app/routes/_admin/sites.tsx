@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AutoSiteControls, AutoUpdatePanel, type AutoUpdateRunView } from "~/components/admin/auto-update-panel";
+import { AutoSiteControls, AutoUpdatePanel, UpdateAllBar, type AutoUpdateRunView } from "~/components/admin/auto-update-panel";
 import { getAutoUpdateConfig, saveAutoUpdateConfig, startAutoUpdateRun } from "~/lib/agent/auto-update.server";
 import { levelAllowed, parseSkip, type AutoUpdateLevel } from "~/lib/agent/auto-update-rules";
 import { jobReason } from "~/lib/agent/job-reason";
@@ -182,6 +182,17 @@ export async function action({ request, context }: Route.ActionArgs) {
     const skip = [...new Set(form.getAll("skip").map(String).filter((v) => /^(plugin|theme|core):[\w.@/-]{1,200}$/.test(v)))].slice(0, 200);
     await env.DB.prepare("UPDATE sites SET auto_update_skip = ? WHERE id = ?").bind(skip.length ? JSON.stringify(skip) : null, site.id).run();
     return { ok: `บันทึกรายการห้ามอัปอัตโนมัติของ ${new URL(site.site_url).host} แล้ว (${skip.length} รายการ)` };
+  }
+  if (intent === "update_all") {
+    const r = await startAutoUpdateRun(env, {
+      trigger: "manual", userId: user.id, allSites: true, ctx: context.cloudflare.ctx,
+      rules: { level: form.get("level") === "all" ? "all" : "minor", core: form.get("core") === "1" },
+    });
+    if ("error" in r) return { error: r.error };
+    const skippedNote = r.skipped.length ? ` · ข้าม ${r.skipped.length} เว็บ (${r.skipped.slice(0, 3).map((x) => `${x.host}: ${x.reason}`).join(", ")})` : "";
+    return r.queued
+      ? { ok: `เริ่มอัปเดต ${r.queued} รายการ ใน ${r.sites} เว็บ${skippedNote} · เสร็จแล้วจะสรุปทาง Telegram` }
+      : { ok: `ไม่มีรายการที่ต้องอัปเดต${skippedNote}` };
   }
   if (intent === "auto_run_now" || intent === "auto_run_site") {
     const siteId = intent === "auto_run_site" ? String(form.get("site_id") ?? "") : undefined;
@@ -475,6 +486,10 @@ export default function AdminSitesPage() {
           <Stat label="backup มีปัญหา" value={backupBad.length} unit="เว็บ" warn={backupBad.length > 0} />
           <Stat label="ขาดการติดต่อ" value={silent.length} unit="เว็บ" warn={silent.length > 0} sub="เกิน 3 ชม." />
         </div>
+      )}
+
+      {canManage && sites.length > 0 && (
+        <UpdateAllBar pending={totalUpdates} siteCount={needUpdates.length} paused={paused} />
       )}
 
       {canManage && sites.length > 0 && (

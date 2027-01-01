@@ -182,3 +182,47 @@ export function AutoSiteControls({ siteId, enabled, skip, items, paused }: {
     </div>
   );
 }
+
+/**
+ * One button that queues every pending update on every connected site, opted
+ * in or not. Major versions are left out unless asked for. Each job still goes
+ * through backup → update → site check → rollback on the site.
+ */
+export function UpdateAllBar({ pending, siteCount, paused }: { pending: number; siteCount: number; paused: boolean }) {
+  const nav = useNavigation();
+  const running = nav.state !== "idle" && nav.formData?.get("intent") === "update_all";
+  const [level, setLevel] = useState<"minor" | "all">("minor");
+  return (
+    <Form method="post" className="flex flex-col gap-3 rounded-[20px] border border-line bg-white px-5 py-4 sm:flex-row sm:items-center">
+      <div className="min-w-0 flex-1">
+        <p className="text-[16px] font-semibold text-ink">อัปเดตทุกเว็บ</p>
+        <p className="mt-0.5 text-xs text-muted-ink">
+          รออัปเดต {pending} รายการ ใน {siteCount} เว็บ · ข้ามเว็บที่ขาดการติดต่อ ปิดการแก้ไขไฟล์ หรือหมดสัญญา และรายการที่ตั้งให้ข้ามไว้
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <NativeSelect name="level" value={level} onChange={(e) => setLevel(e.target.value === "all" ? "all" : "minor")} aria-label="ระดับการอัปเดต" className="h-9 text-[13px]">
+          <option value="minor">ไม่รวม Major (แนะนำ)</option>
+          <option value="all">รวม Major ด้วย</option>
+        </NativeSelect>
+        <label className="inline-flex items-center gap-1.5 text-[13px] text-ink">
+          <input type="checkbox" name="core" value="1" defaultChecked className="h-4 w-4 accent-ink" />
+          รวม WordPress core
+        </label>
+        <ConfirmButton
+          name="intent" value="update_all" disabled={paused || pending === 0 || running}
+          confirmLabel="อัปเดตทั้งหมด"
+          destructive={level === "all"}
+          message={
+            level === "all"
+              ? `อัปเดตทุกรายการในทุกเว็บ รวม Major ด้วย? Major มักเปลี่ยนการทำงานของปลั๊กอิน ระบบย้อนกลับได้เฉพาะไฟล์ ถ้าปลั๊กอินแก้ฐานข้อมูลไปแล้วอาจย้อนไม่หมด`
+              : `อัปเดตทุกรายการที่ไม่ใช่ Major ในทุกเว็บตอนนี้? ทุกงานสำรองก่อนอัป เช็กเว็บหลังอัป และย้อนกลับเองถ้าพัง เสร็จแล้วสรุปทาง Telegram`
+          }
+          className="inline-flex h-9 items-center gap-2 rounded-full bg-ink px-4 text-[13px] font-semibold text-white hover:bg-ink/90 disabled:opacity-50"
+        >
+          {running ? "กำลังเริ่ม…" : "อัปเดตทั้งหมด"}
+        </ConfirmButton>
+      </div>
+    </Form>
+  );
+}

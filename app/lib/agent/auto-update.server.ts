@@ -78,7 +78,16 @@ type Skipped = { host: string; reason: string };
  */
 export async function startAutoUpdateRun(
   env: CloudflareEnv,
-  opts: { trigger: "schedule" | "manual"; userId?: string; siteIds?: string[]; ctx?: ExecutionContext },
+  opts: {
+    trigger: "schedule" | "manual";
+    userId?: string;
+    siteIds?: string[];
+    /** Every paired site, opted in or not (the "update everything" button). */
+    allSites?: boolean;
+    /** Use these rules instead of the saved schedule's. */
+    rules?: { level: AutoUpdateLevel; core: boolean };
+    ctx?: ExecutionContext;
+  },
 ): Promise<{ runId: string; sites: number; queued: number; skipped: Skipped[] } | { error: string }> {
   if (await env.SESSIONPORTAL.get(CARE_PAUSED_KEY)) return { error: "ระบบอัปเดตถูกหยุดอยู่ กด “เปิดการอัปเดต” ก่อน" };
   const cfg = await getAutoUpdateConfig(env);
@@ -87,7 +96,10 @@ export async function startAutoUpdateRun(
   const runId = generateId();
 
   const rows = await db.listAllSitesWithInventory();
-  const targets = opts.siteIds ? rows.filter((r) => opts.siteIds!.includes(r.id)) : rows.filter((r) => r.auto_update === 1);
+  const targets = opts.allSites
+    ? rows
+    : opts.siteIds ? rows.filter((r) => opts.siteIds!.includes(r.id)) : rows.filter((r) => r.auto_update === 1);
+  const rules = opts.rules ?? { level: cfg.level, core: cfg.core };
   const platforms = new Map(
     (await env.DB.prepare("SELECT id, platform FROM clients").all<{ id: string; platform: string }>()).results.map((c) => [c.id, c.platform]),
   );
@@ -114,8 +126,8 @@ export async function startAutoUpdateRun(
 
     const skip = new Set(parseSkip(r.auto_update_skip));
     const items = pendingUpdates(inv)
-      .filter((u) => levelAllowed(cfg.level, u.level))
-      .filter((u) => u.kind !== "core" || cfg.core)
+      .filter((u) => levelAllowed(rules.level, u.level))
+      .filter((u) => u.kind !== "core" || rules.core)
       .filter((u) => !skip.has(`${u.kind}:${u.slug}`))
       .map((u) => ({ kind: u.kind, slug: u.slug }));
     if (items.length === 0) continue;
