@@ -23,8 +23,15 @@ class DoAction_Care_Runner {
 	/** @var string[] */
 	private $log = array();
 
-	/** Set when the site is left broken (or was already broken): the portal then stops this site's queue. */
+	/** Set when the site is left broken: the portal then stops this site's queue. */
 	private $broken = false;
+
+	/**
+	 * Set when the site didn't answer its health check before an update (slow
+	 * or briefly down): nothing was touched, so the portal puts the job back
+	 * and tries again later instead of cancelling the queue.
+	 */
+	private $deferred = false;
 
 	/** Cron/wake entry point: run every due job, then refresh the inventory. */
 	public static function poll() {
@@ -85,7 +92,8 @@ class DoAction_Care_Runner {
 						'status'         => $result['status'],
 						'result_version' => $result['version'],
 						'site_broken'    => $runner->broken,
-						'log'            => substr( implode( "\n", $runner->log ), 0, 7900 ),
+						'deferred'       => $runner->deferred,
+						'log'            => self::clip_log( $runner->log ),
 					);
 					$sent = DoAction_Care_Api_Client::signed_post( 'jobs/report', $report );
 					if ( is_wp_error( $sent ) ) {
@@ -93,8 +101,8 @@ class DoAction_Care_Runner {
 					}
 				}
 				++$ran;
-				if ( $runner->broken ) {
-					break; // The portal stops this site's queue; don't touch a broken site again.
+				if ( $runner->broken || $runner->deferred ) {
+					break; // Broken: the portal stops the queue. Deferred: it retries later.
 				}
 				// Our own files were just replaced; stop before old and new code mix.
 				if ( self::SELF === (string) $job['slug'] ) {
@@ -126,6 +134,51 @@ class DoAction_Care_Runner {
 
 	private function note( $line ) {
 		$this->log[] = gmdate( 'H:i:s' ) . ' ' . $line;
+	}
+
+	/**
+	 * The portal keeps 8000 characters. Keep the start and, above all, the end
+	 * (the outcome): a long upgrader message must never push it out.
+	 *
+	 * @param string[] $lines
+	 */
+	private static function clip_log( array $lines ) {
+		$text = implode( "\n", $lines );
+		if ( strlen( $text ) <= 7900 ) {
+			return $text;
+		}
+		$head = substr( $text, 0, 2500 );
+		$tail = substr( $text, -5300 );
+		return $head . "\n…\n" . $tail;
+	}
+
+	/** Long file lists ("could not copy a.php, b.php, …") only need their start. */
+	private static function short( $message, $max = 300 ) {
+		$message = (string) $message;
+		return strlen( $message ) > $max ? substr( $message, 0, $max ) . '…' : $message;
+	}
+
+	/**
+	 * The pre-update check, tried a few times: one slow answer is not a broken
+	 * site. Still failing: defer (touch nothing, try again on a later run).
+	 *
+	 * @return bool true when the site answered and the update may go ahead
+	 */
+	private function precheck() {
+		for ( $try = 0; $try < 3; $try++ ) {
+			if ( $try > 0 ) {
+				sleep( 15 );
+			}
+			$before = $this->check_site();
+			if ( $before['ok'] ) {
+				$this->note( 'ตรวจก่อนอัปเดต: ' . $before['detail'] );
+				return true;
+			}
+			$this->note( 'ตรวจก่อนอัปเดตไม่ผ่าน (ครั้งที่ ' . ( $try + 1 ) . '): ' . $before['detail'] );
+		}
+		$this->note( 'เว็บไม่ตอบหรือมีปัญหาก่อนอัปเดต — ไม่ได้แตะอะไร เลื่อนไปรอบหน้า' );
+		$this->deferred = true;
+		return false;
 	}
 
 	/**
@@ -174,7 +227,7 @@ class DoAction_Care_Runner {
 			$messages[] = $skin->result->get_error_message();
 		}
 		if ( $messages ) {
-			$this->note( 'upgrader: ' . implode( ' | ', array_slice( $messages, -5 ) ) );
+			$this->note( 'upgrader: ' . implode( ' | ', array_map( array( __CLASS__, 'short' ), array_slice( $messages, -5 ) ) ) );
 		}
 	}
 
@@ -286,13 +339,9 @@ class DoAction_Care_Runner {
 	 * @return array{status:string,version:?string}
 	 */
 	private function guarded_update( $target, callable $update, callable $version, $from, $plugin_file = null ) {
-		$before = $this->check_site();
-		if ( ! $before['ok'] ) {
-			$this->note( 'เว็บมีปัญหาอยู่แล้วก่อนอัปเดต: ' . $before['detail'] . ' — ไม่ได้อัปเดต' );
-			$this->broken = true;
+		if ( ! $this->precheck() ) {
 			return $this->result( 'failed' );
 		}
-		$this->note( 'ตรวจก่อนอัปเดต: ' . $before['detail'] );
 
 		$backup = $this->backup( $target );
 		if ( ! $backup ) {
@@ -327,7 +376,7 @@ class DoAction_Care_Runner {
 		}
 		$this->clear_maintenance();
 		if ( true !== $ok || is_wp_error( $ok ) ) {
-			$this->note( 'อัปเดตไม่สำเร็จ: ' . ( is_wp_error( $ok ) ? $ok->get_error_message() : 'upgrader คืนค่า ' . var_export( $ok, true ) ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export
+			$this->note( 'อัปเดตไม่สำเร็จ: ' . ( is_wp_error( $ok ) ? self::short( $ok->get_error_message() ) : 'upgrader คืนค่า ' . var_export( $ok, true ) ) ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export
 			return $this->restore( $backup, $target, $from );
 		}
 
@@ -354,6 +403,13 @@ class DoAction_Care_Runner {
 		if ( $ok && $check['ok'] ) {
 			$this->note( 'ย้อนกลับเป็นเวอร์ชัน ' . $from . ' แล้ว เว็บกลับมาปกติ (' . $check['detail'] . ')' );
 			return $this->result( 'rolled_back', $from );
+		}
+		if ( $check['ok'] ) {
+			// Usually file permissions: the same files the update couldn't write
+			// can't be put back either. The site still works, so only this item
+			// needs a person; the rest of the queue goes on.
+			$this->note( 'กู้ไฟล์เดิมกลับได้ไม่ครบ (มักเป็นสิทธิ์ไฟล์บนเซิร์ฟเวอร์) แต่เว็บยังทำงานปกติ (' . $check['detail'] . ') — ข้ามตัวนี้ ให้คนตรวจไฟล์ แล้วทำตัวอื่นต่อ' );
+			return $this->result( 'failed', $from );
 		}
 		$this->note( '!!! ย้อนกลับแล้วแต่เว็บยังมีปัญหา: ' . $check['detail'] . ' — ต้องตรวจด่วน' );
 		$this->broken = true;
@@ -421,13 +477,9 @@ class DoAction_Care_Runner {
 				return $i['name'] . ' ' . $i['from'] . ' → ' . $i['to'];
 			}, $items ) ) );
 
-			$before = $this->check_site();
-			if ( ! $before['ok'] ) {
-				$this->note( 'เว็บมีปัญหาอยู่แล้วก่อนอัปเดต: ' . $before['detail'] . ' — ไม่ได้อัปเดต' );
-				$this->broken = true;
+			if ( ! $this->precheck() ) {
 				return $this->fill( $jobs, $out, 'failed' );
 			}
-			$this->note( 'ตรวจก่อนอัปเดต: ' . $before['detail'] );
 
 			foreach ( $items as $k => $i ) {
 				$zip = $this->backup( $i['target'] );
@@ -480,7 +532,7 @@ class DoAction_Care_Runner {
 				}
 				if ( ! $ok || is_wp_error( $ok ) ) {
 					$this->note_skin( $skin, false );
-					$this->note( 'อัปเดต ' . $i['name'] . ' ไม่สำเร็จ' . ( is_wp_error( $ok ) ? ': ' . $ok->get_error_message() : '' ) . ' — ไม่อัปเดตทั้งชุด' );
+					$this->note( 'อัปเดต ' . $i['name'] . ' ไม่สำเร็จ' . ( is_wp_error( $ok ) ? ': ' . self::short( $ok->get_error_message() ) : '' ) . ' — ไม่อัปเดตทั้งชุด' );
 					$updated = false;
 					break;
 				}
@@ -521,6 +573,13 @@ class DoAction_Care_Runner {
 				$this->note( 'ย้อนกลับทั้งชุดแล้ว เว็บกลับมาปกติ (' . $check['detail'] . ')' );
 				foreach ( $items as $i ) {
 					$out[ $i['id'] ] = $this->result( 'rolled_back', $i['from'] );
+				}
+				return $out;
+			}
+			if ( $check['ok'] ) {
+				$this->note( 'กู้ไฟล์เดิมทั้งชุดกลับได้ไม่ครบ (มักเป็นสิทธิ์ไฟล์บนเซิร์ฟเวอร์) แต่เว็บยังทำงานปกติ (' . $check['detail'] . ') — ข้ามชุดนี้ ให้คนตรวจไฟล์ แล้วทำตัวอื่นต่อ' );
+				foreach ( $items as $i ) {
+					$out[ $i['id'] ] = $this->result( 'failed', $i['from'] );
 				}
 				return $out;
 			}
@@ -646,10 +705,7 @@ class DoAction_Care_Runner {
 
 	private function update_core() {
 		$age = self::latest_backup_age();
-		$before = $this->check_site();
-		if ( ! $before['ok'] ) {
-			$this->note( 'เว็บมีปัญหาอยู่แล้วก่อนอัปเดต: ' . $before['detail'] . ' — ไม่ได้อัปเดต' );
-			$this->broken = true;
+		if ( ! $this->precheck() ) {
 			return $this->result( 'failed' );
 		}
 		wp_version_check( array(), true );
@@ -725,7 +781,14 @@ class DoAction_Care_Runner {
 					'timeout'     => 30,
 					'redirection' => 3,
 					'sslverify'   => false, // loopback to ourselves; local certs are often self-signed
-					'headers'     => array( 'Cache-Control' => 'no-cache' ),
+					'headers'     => array(
+						'Cache-Control' => 'no-cache',
+						// Page-cache plugins (Breeze, WP Rocket, LiteSpeed, W3TC…) serve
+						// cached HTML to anonymous visitors before WordPress even loads,
+						// whatever the query string. They all pass through requests that
+						// carry a logged-in cookie; this one logs nobody in.
+						'Cookie'        => 'wordpress_logged_in_doaction_care=check; comment_author_doaction_care=check',
+					),
 				)
 			);
 			$path = (string) wp_parse_url( $url, PHP_URL_PATH );
@@ -743,7 +806,11 @@ class DoAction_Care_Runner {
 					'detail' => $path . ' HTTP ' . $code . ( self::looks_fatal( $body ) ? ' มีข้อความ fatal error' : '' ),
 				);
 			}
-			if ( false !== strpos( $url, 'doaction_care_check=' ) && false === strpos( $body, 'DOACTION_CARE_OK:' . $token ) ) {
+			// The marker comes in the body and in a header: an output filter
+			// (minify, cache) may rewrite the body but not our header.
+			$marked = false !== strpos( $body, 'DOACTION_CARE_OK:' . $token )
+				|| hash_equals( $token, (string) wp_remote_retrieve_header( $res, 'x-doaction-care-ok' ) );
+			if ( false !== strpos( $url, 'doaction_care_check=' ) && ! $marked ) {
 				return array(
 					'ok'     => false,
 					'detail' => 'ตรวจการทำงานของ PHP ไม่ผ่าน (HTTP ' . $code . ')',

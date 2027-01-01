@@ -75,6 +75,8 @@ export const JobReportSchema = z.object({
   log: z.string().max(8000),
   /** The site is broken after this run (or already was): stop its queue and alert. */
   site_broken: z.boolean().default(false),
+  /** The site didn't answer its pre-update check; nothing was touched: retry later. */
+  deferred: z.boolean().default(false),
 });
 
 export const WidgetTicketSchema = z.object({
