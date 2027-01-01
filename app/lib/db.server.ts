@@ -182,12 +182,12 @@ export function createDB(d1: D1Database) {
     },
 
     async createClient(
-      client: Omit<Client, "created_at" | "sso_enabled" | "ticket_block" | "deleted_at">
+      client: Omit<Client, "created_at" | "sso_enabled" | "ticket_block" | "deleted_at" | "platform"> & { platform?: Client["platform"] }
     ): Promise<void> {
       await d1
         .prepare(
-          `INSERT INTO clients (id, user_id, company_name, website_url, cc_emails, package, contract_start, contract_end, notes, kind)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO clients (id, user_id, company_name, website_url, cc_emails, package, contract_start, contract_end, notes, kind, platform)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           client.id,
@@ -199,7 +199,8 @@ export function createDB(d1: D1Database) {
           client.contract_start,
           client.contract_end,
           client.notes,
-          client.kind
+          client.kind,
+          client.platform ?? "wordpress"
         )
         .run();
     },

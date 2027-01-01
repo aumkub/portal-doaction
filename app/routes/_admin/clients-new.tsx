@@ -13,6 +13,7 @@ import { Button } from "~/components/ui/button";
 import { NativeSelect } from "~/components/ui/native-select";
 import { useT } from "~/lib/i18n";
 import { useState } from "react";
+import { PLATFORMS, parsePlatform } from "~/lib/platform";
 
 export function meta() {
   return [{ title: "เพิ่มลูกค้าใหม่ — Admin" }];
@@ -63,8 +64,8 @@ export async function action({ request, context }: Route.ActionArgs) {
           "INSERT INTO users (id, email, name, role, team_type, avatar_url, created_at, updated_at) VALUES (?, ?, ?, 'client', 'co-admin', NULL, unixepoch(), unixepoch())"
         ).bind(userId, `internal-${clientId}@internal.invalid`, company_name),
         env.DB.prepare(
-          "INSERT INTO clients (id, user_id, company_name, website_url, package, notes, kind) VALUES (?, ?, ?, ?, 'basic', ?, 'internal')"
-        ).bind(clientId, userId, company_name, website_url || null, notes || null),
+          "INSERT INTO clients (id, user_id, company_name, website_url, package, notes, kind, platform) VALUES (?, ?, ?, ?, 'basic', ?, 'internal', ?)"
+        ).bind(clientId, userId, company_name, website_url || null, notes || null, parsePlatform(formData.get("platform"))),
       ]);
     } catch (e) {
       console.error("[clients-new] internal create failed", e);
@@ -104,6 +105,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     contract_end: noContractEnd ? null : (contract_end || null),
     notes: notes || null,
     kind: "client",
+    platform: parsePlatform(formData.get("platform")),
   });
 
   // Send magic-link invite email
@@ -204,10 +206,16 @@ export default function AdminClientsNewPage({ actionData }: Route.ComponentProps
               <Input id="company_name" name="company_name" placeholder={internal ? "เช่น do action Blog" : "บริษัท ตัวอย่าง จำกัด"} required />
               {errors?.company_name && <p className="text-[#B4541A] text-xs">{errors.company_name[0]}</p>}
             </div>
-            <div className="space-y-1.5 sm:col-span-2">
+            <div className="space-y-1.5">
               <Label htmlFor="website_url">{t("admin_client_new_website")}</Label>
               <Input id="website_url" name="website_url" type="url" placeholder="https://example.com" />
               {errors?.website_url && <p className="text-[#B4541A] text-xs">{errors.website_url[0]}</p>}
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="platform">แพลตฟอร์มเว็บไซต์</Label>
+              <NativeSelect id="platform" name="platform" defaultValue="wordpress">
+                {PLATFORMS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+              </NativeSelect>
             </div>
             {!internal && (<>
             <div className="space-y-1.5 sm:col-span-2">

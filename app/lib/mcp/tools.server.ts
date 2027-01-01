@@ -160,6 +160,7 @@ export const tools = [
           id: c.id,
           company_name: c.company_name,
           website_url: c.website_url,
+          platform: c.platform,
           package: c.package,
           kind: c.kind,
           contract_start: c.contract_start,

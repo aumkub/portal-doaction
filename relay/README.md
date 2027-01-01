@@ -54,3 +54,14 @@ npx wrangler secret put WAKE_RELAY_SECRET   # same value as RELAY_SECRET
 ```
 
 Remove both secrets to go back to waking sites directly from the Worker.
+
+## TLS expiry (`POST /tls`)
+
+The same relay also answers `POST /tls` with body `{"host": "example.com"}`
+(signed like `/wake`). It connects to the host on port 443, reads the
+certificate the site serves and returns `{ valid_to, authorized }`. The portal's
+hourly site check uses it for SSL expiry, because a Worker cannot see TLS
+certificates. Only public hostnames are accepted (no IPs, no private
+addresses). After updating `wake-relay.mjs`, restart the service:
+`sudo systemctl restart wake-relay`. Until then the portal falls back to
+certificate transparency logs, which can lag by weeks.
