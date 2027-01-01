@@ -1306,7 +1306,7 @@ export function createDB(d1: D1Database) {
           // No log column: lists are polled while updates run, logs load on demand.
           `SELECT j.id, j.site_id, j.kind, j.slug, j.name, j.from_version, j.to_version, j.status, j.not_before,
                   j.created_by, j.created_at, j.started_at, j.finished_at, j.result_version, j.reported_at,
-                  j.log IS NOT NULL AND j.log != '' AS has_log, s.site_url, u.name AS created_by_name FROM site_jobs j
+                  j.log IS NOT NULL AND j.log != '' AS has_log, s.site_url, COALESCE(u.name, CASE WHEN j.created_by LIKE 'auto:%' THEN 'อัตโนมัติ' END) AS created_by_name FROM site_jobs j
            JOIN sites s ON s.id = j.site_id LEFT JOIN users u ON u.id = j.created_by
            ${where.length ? "WHERE " + where.join(" AND ") : ""}
            ORDER BY j.created_at DESC LIMIT ?`
@@ -1356,6 +1356,10 @@ export type SiteRow = {
   id: string; client_id: string; site_url: string; secret_enc: string;
   paired_at: number; last_seen_at: number | null; revoked_at: number | null;
   plugin_version: string | null; wp_version: string | null; php_version: string | null;
+  /** 1 = included in automatic update runs. */
+  auto_update?: number;
+  /** JSON array of "kind:slug" never updated automatically. */
+  auto_update_skip?: string | null;
 };
 
 export type DB = ReturnType<typeof createDB>;
