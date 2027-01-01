@@ -1,6 +1,7 @@
 import { Form, useFetcher } from "react-router";
 import { ConfirmButton } from "~/components/ui/confirm-button";
-import { bangkokYearMonth, isContractExpired, isInternal } from "~/lib/contract";
+import { CONTRACT_SOON_DAYS, bangkokYearMonth, contractDaysLeft, isContractExpired, isInternal } from "~/lib/contract";
+import { ContractCountdown } from "~/components/admin/contract-countdown";
 import { useState, useMemo, type FormEvent } from "react";
 import type { Route } from "./+types/clients";
 import Pagination from "~/components/ui/Pagination";
@@ -10,7 +11,7 @@ import { formatRelativeTime } from "~/lib/utils";
 import type { Client } from "~/types";
 import { useT } from "~/lib/i18n";
 import type { TranslationKey } from "~/lib/translations";
-import { FaCirclePlus, FaChevronRight, FaGlobe, FaUserSecret, FaMagnifyingGlass, FaUsers, FaClock, FaFileCircleXmark, FaCircleCheck, FaLinkSlash } from "react-icons/fa6";
+import { FaCirclePlus, FaChevronRight, FaGlobe, FaUserSecret, FaMagnifyingGlass, FaUsers, FaClock, FaFileCircleXmark, FaCircleCheck, FaLinkSlash, FaHourglassHalf } from "react-icons/fa6";
 
 export function meta() {
   return [{ title: "จัดการลูกค้า — Admin" }];
@@ -49,6 +50,7 @@ export async function loader({ request, context }: Route.LoaderArgs) {
         has_monthly_report: skipReportCheck ? true : has_monthly_report,
         skip_report_check: skipReportCheck,
         contract_expired: contractExpired,
+        contract_days: contractDaysLeft(client.contract_end),
         site_connected: connected.has(client.id),
       };
     })
@@ -62,15 +64,19 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   // string compare against today's Bangkok date is enough.
   const contractParam = url.searchParams.get("contract");
   const contractFilter: ContractFilter =
-    contractParam === "expired" || contractParam === "all" || contractParam === "internal" ? contractParam : "active";
+    contractParam === "expired" || contractParam === "all" || contractParam === "internal" || contractParam === "expiring" ? contractParam : "active";
   const isExpired = (c: { contract_end: string | null }) => isContractExpired(c.contract_end);
   const paying = allClientsWithStatus.filter((c) => !isInternal(c));
   const internalCount = allClientsWithStatus.length - paying.length;
   const expiredCount = paying.filter(isExpired).length;
+  const isExpiring = (c: { contract_days: number | null }) => c.contract_days !== null && c.contract_days >= 0 && c.contract_days <= CONTRACT_SOON_DAYS;
+  const expiringCount = paying.filter(isExpiring).length;
   const contractScoped =
     contractFilter === "internal"
       ? allClientsWithStatus.filter(isInternal)
-      : paying.filter((c) => (contractFilter === "all" ? true : contractFilter === "expired" ? isExpired(c) : !isExpired(c)));
+      : contractFilter === "expiring"
+        ? paying.filter(isExpiring).sort((a, b) => (a.contract_days ?? 0) - (b.contract_days ?? 0))
+        : paying.filter((c) => (contractFilter === "all" ? true : contractFilter === "expired" ? isExpired(c) : !isExpired(c)));
   const total = contractScoped.length;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -98,12 +104,13 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     currentYear,
     contractFilter,
     expiredCount,
+    expiringCount,
     internalCount,
     activeCount: paying.length - expiredCount,
   };
 }
 
-type ContractFilter = "active" | "expired" | "all" | "internal";
+type ContractFilter = "active" | "expiring" | "expired" | "all" | "internal";
 
 /** Toggle this month's "looked after" mark for a client. Admin only. */
 export async function action({ request, context }: Route.ActionArgs) {
@@ -206,18 +213,11 @@ function ClientActions({
   );
 }
 
-function daysUntil(end: string | null): number | null {
-  if (!end) return null;
-  const ms = Date.parse(`${end}T23:59:59+07:00`);
-  if (Number.isNaN(ms)) return null;
-  return Math.ceil((ms - Date.now()) / 86400000);
-}
-
 export default function AdminClientsPage({ loaderData }: Route.ComponentProps) {
-  const { care, careCount, clients, userRole, page, totalPages, total, currentMonth, currentYear, contractFilter, expiredCount, activeCount, internalCount } = loaderData as {
+  const { care, careCount, clients, userRole, page, totalPages, total, currentMonth, currentYear, contractFilter, expiredCount, expiringCount, activeCount, internalCount } = loaderData as {
     care: Record<string, { at: number; by: string }>;
     careCount: number;
-    clients: Array<Client & { first_login_at: number | null; has_monthly_report: boolean; skip_report_check?: boolean; contract_expired: boolean; site_connected: boolean }>;
+    clients: Array<Client & { first_login_at: number | null; has_monthly_report: boolean; skip_report_check?: boolean; contract_expired: boolean; contract_days: number | null; site_connected: boolean }>;
     userRole: string;
     page: number;
     totalPages: number;
@@ -226,6 +226,7 @@ export default function AdminClientsPage({ loaderData }: Route.ComponentProps) {
     currentYear: number;
     contractFilter: ContractFilter;
     expiredCount: number;
+    expiringCount: number;
     activeCount: number;
     internalCount: number;
   };
@@ -263,6 +264,7 @@ export default function AdminClientsPage({ loaderData }: Route.ComponentProps) {
 
   const contractCards = [
     { value: "active" as const, label: L("ใช้งานอยู่", "Active"), count: activeCount, chip: "bg-emerald-50 text-emerald-700", icon: FaCircleCheck },
+    { value: "expiring" as const, label: L(`ใกล้หมด (${CONTRACT_SOON_DAYS} วัน)`, `Ending in ${CONTRACT_SOON_DAYS}d`), count: expiringCount, chip: "bg-[#FFF6C2] text-[#6B5B00]", icon: FaHourglassHalf },
     { value: "expired" as const, label: L("หมดอายุ", "Expired"), count: expiredCount, chip: "bg-[#FDE7DA] text-[#B4541A]", icon: FaClock },
     { value: "all" as const, label: L("ลูกค้าทั้งหมด", "All clients"), count: activeCount + expiredCount, chip: "bg-paper text-ink-soft", icon: FaUsers },
     { value: "internal" as const, label: L("เว็บในเครือ", "In-house"), count: internalCount, chip: "bg-brand-yellow/40 text-ink", icon: FaGlobe },
@@ -308,7 +310,7 @@ export default function AdminClientsPage({ loaderData }: Route.ComponentProps) {
       </div>
 
       {/* ── Contract filter cards ── */}
-      <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 sm:mx-0 sm:grid sm:grid-cols-4 sm:overflow-visible sm:px-0 sm:pb-0">
+      <div className="-mx-4 flex gap-3 overflow-x-auto px-4 pb-1 sm:mx-0 sm:grid sm:grid-cols-5 sm:overflow-visible sm:px-0 sm:pb-0">
         {contractCards.map((c) => {
           const active = contractFilter === c.value;
           return (
@@ -397,8 +399,6 @@ export default function AdminClientsPage({ loaderData }: Route.ComponentProps) {
           <ul className="divide-y divide-line-soft">
             {filtered.map((client) => {
               const styles = packageStyles[client.package];
-              const days = daysUntil(client.contract_end);
-              const endingSoon = !client.contract_expired && days !== null && days <= 30;
               const site = client.website_url?.replace(/^https?:\/\//, "").replace(/\/$/, "");
               return (
                 <li key={client.id} className="flex flex-col gap-3 px-5 py-3.5 hover:bg-paper/60 sm:flex-row sm:items-center">
@@ -434,18 +434,7 @@ export default function AdminClientsPage({ loaderData }: Route.ComponentProps) {
                           {t(packageKeys[client.package])}
                         </span>
                         <span aria-hidden="true">·</span>
-                        {client.contract_expired ? (
-                          <span className="shrink-0 rounded-full bg-[#FDE7DA] px-2 py-0.5 text-[11px] font-semibold text-[#B4541A]">
-                            {L("หมดอายุ", "Expired")} {client.contract_end}
-                          </span>
-                        ) : client.contract_end ? (
-                          <span className={`shrink-0 tabular-nums ${endingSoon ? "font-semibold text-[#B4541A]" : ""}`}>
-                            {t("admin_col_contract")}: {client.contract_end}
-                            {endingSoon && days !== null ? ` (${L(`อีก ${days} วัน`, `${days}d left`)})` : ""}
-                          </span>
-                        ) : (
-                          <span className="shrink-0">{t("settings_contract_no_expiry")}</span>
-                        )}
+                        <ContractCountdown days={client.contract_days} end={client.contract_end} lang={lang === "en" ? "en" : "th"} />
                         </>)}
                       </span>
                     </span>

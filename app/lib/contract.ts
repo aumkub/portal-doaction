@@ -32,3 +32,26 @@ export function bangkokYearMonth(): { year: number; month: number } {
 export function clientSupportExpired(client: { kind?: string | null; contract_end: string | null }): boolean {
   return !isInternal(client) && isContractExpired(client.contract_end);
 }
+
+/** Contracts within this many days of their end date count as "ending soon". */
+export const CONTRACT_SOON_DAYS = 60;
+
+/**
+ * Days from today (Bangkok) to the contract's end date: 0 on the last day,
+ * negative once it has ended. Null for open-ended contracts.
+ */
+export function contractDaysLeft(contractEnd: string | null | undefined, today = bangkokToday()): number | null {
+  if (!contractEnd || !/^\d{4}-\d{2}-\d{2}$/.test(contractEnd)) return null;
+  return Math.round((Date.parse(`${contractEnd}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000);
+}
+
+export type ContractTone = "expired" | "urgent" | "soon" | "ok" | "none";
+
+/** Colour band for a countdown: ended, 7 days or less, within the "soon" window, fine, open-ended. */
+export function contractTone(days: number | null): ContractTone {
+  if (days === null) return "none";
+  if (days < 0) return "expired";
+  if (days <= 7) return "urgent";
+  if (days <= CONTRACT_SOON_DAYS) return "soon";
+  return "ok";
+}
