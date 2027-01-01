@@ -8,6 +8,7 @@ import { listTemporaryAttachmentKeys } from "~/lib/attachments.server";
 import { purgeTelegramTokens } from "~/lib/telegram-2fa.server";
 import { flushHeldTicketEmails, runDailyEmailAlerts } from "~/lib/email-alerts.server";
 import { runSiteChecks } from "~/lib/site-checks.server";
+import { followUpAutoUpdateRuns, runScheduledAutoUpdates } from "~/lib/agent/auto-update.server";
 
 // AppLoadContext is augmented in app/types/cloudflare.d.ts
 
@@ -58,6 +59,8 @@ export default {
     ctx.waitUntil(runDailyEmailAlerts(env));
     ctx.waitUntil(flushHeldTicketEmails(env));
     ctx.waitUntil(runSiteChecks(env));
+    ctx.waitUntil(runScheduledAutoUpdates(env, ctx));
+    ctx.waitUntil(followUpAutoUpdateRuns(env));
     const now = Math.floor(Date.now() / 1000);
     ctx.waitUntil(createDB(env.DB).failStaleSiteJobs(now - JOB_STALE_AFTER_S));
     ctx.waitUntil(createDB(env.DB).expireUnclaimedSiteJobs(now - 86400));

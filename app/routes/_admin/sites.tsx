@@ -1,4 +1,8 @@
 import { useEffect, useState } from "react";
+import { AutoSiteControls, AutoUpdatePanel, type AutoUpdateRunView } from "~/components/admin/auto-update-panel";
+import { getAutoUpdateConfig, saveAutoUpdateConfig, startAutoUpdateRun } from "~/lib/agent/auto-update.server";
+import { levelAllowed, parseSkip, type AutoUpdateLevel } from "~/lib/agent/auto-update-rules";
+import { jobReason } from "~/lib/agent/job-reason";
 import { platformLabel } from "~/lib/platform";
 import { Form, Link, useActionData, useLoaderData, useNavigation, useRevalidator, useSearchParams } from "react-router";
 import { backupIssues } from "~/lib/agent/backup-health";
@@ -16,7 +20,7 @@ export function meta() {
   return [{ title: "เว็บไซต์ — Admin" }];
 }
 
-type SiteWithClient = ConnectedSite & { client: { id: string; name: string }; internal: boolean; expired: boolean };
+type SiteWithClient = ConnectedSite & { client: { id: string; name: string }; internal: boolean; expired: boolean; auto_update?: number; auto_update_skip?: string | null };
 
 export async function loader({ request, context }: Route.LoaderArgs) {
   const env = context.cloudflare.env;
@@ -76,7 +80,14 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     unconnected = unconnected.filter((c) => assigned.has(c.id));
     otherPlatforms = otherPlatforms.filter((c) => assigned.has(c.id));
   }
+  const [autoConfig, autoRuns] = await Promise.all([
+    getAutoUpdateConfig(env),
+    env.DB.prepare(
+      "SELECT id, trigger, started_at, sites, queued, finished_at, summary, ai_analysis, skipped FROM auto_update_runs ORDER BY started_at DESC LIMIT 5"
+    ).all<AutoUpdateRunView>().then((r) => r.results).catch(() => [] as AutoUpdateRunView[]),
+  ]);
   return {
+    autoConfig, autoRuns, aiEnabled: Boolean(env.ANTHROPIC_API_KEY),
     sites, jobs, paused, now, wakes, reasons, canManage: user.role === "admin",
     unconnected: unconnected.map((c) => ({ ...c, expired: clientSupportExpired(c) })),
     otherPlatforms,
@@ -146,6 +157,42 @@ export async function action({ request, context }: Route.ActionArgs) {
     const skipped = outcome.length - ok - failed;
     const msg = `ปลุกสำเร็จ ${ok} เว็บ${failed ? ` · ไม่สำเร็จ ${failed}` : ""}${skipped ? ` · ข้าม ${skipped} (เพิ่งปลุกไป)` : ""}`;
     return failed && !ok ? { error: msg } : { ok: msg };
+  }
+  if (intent === "auto_config") {
+    const level = String(form.get("level") ?? "minor");
+    await saveAutoUpdateConfig(env, {
+      enabled: form.get("enabled") === "1",
+      days: form.getAll("days").map(Number).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6),
+      hour: Math.min(23, Math.max(0, Number(form.get("hour")) || 0)),
+      level: (["patch", "minor", "all"].includes(level) ? level : "minor") as AutoUpdateLevel,
+      core: form.get("core") === "1",
+    });
+    return { ok: "บันทึกการตั้งค่าอัปเดตอัตโนมัติแล้ว" };
+  }
+  if (intent === "auto_site_toggle") {
+    const site = await db.getSiteById(String(form.get("site_id") ?? ""));
+    if (!site || site.revoked_at) return { error: "ไม่พบเว็บไซต์" };
+    const on = form.get("enabled") === "1";
+    await env.DB.prepare("UPDATE sites SET auto_update = ? WHERE id = ?").bind(on ? 1 : 0, site.id).run();
+    return { ok: `${new URL(site.site_url).host}: ${on ? "เปิด" : "ปิด"}อัปเดตอัตโนมัติแล้ว` };
+  }
+  if (intent === "auto_site_skip") {
+    const site = await db.getSiteById(String(form.get("site_id") ?? ""));
+    if (!site || site.revoked_at) return { error: "ไม่พบเว็บไซต์" };
+    const skip = [...new Set(form.getAll("skip").map(String).filter((v) => /^(plugin|theme|core):[\w.@/-]{1,200}$/.test(v)))].slice(0, 200);
+    await env.DB.prepare("UPDATE sites SET auto_update_skip = ? WHERE id = ?").bind(skip.length ? JSON.stringify(skip) : null, site.id).run();
+    return { ok: `บันทึกรายการห้ามอัปอัตโนมัติของ ${new URL(site.site_url).host} แล้ว (${skip.length} รายการ)` };
+  }
+  if (intent === "auto_run_now" || intent === "auto_run_site") {
+    const siteId = intent === "auto_run_site" ? String(form.get("site_id") ?? "") : undefined;
+    const r = await startAutoUpdateRun(env, {
+      trigger: "manual", userId: user.id, siteIds: siteId ? [siteId] : undefined, ctx: context.cloudflare.ctx,
+    });
+    if ("error" in r) return { error: r.error };
+    const skippedNote = r.skipped.length ? ` · ข้าม ${r.skipped.length} เว็บ (${r.skipped.slice(0, 3).map((x) => `${x.host}: ${x.reason}`).join(", ")})` : "";
+    return r.queued
+      ? { ok: `เริ่มอัปเดต ${r.queued} รายการ ใน ${r.sites} เว็บ${skippedNote} · เสร็จแล้วจะสรุปทาง Telegram` }
+      : { ok: `ไม่มีรายการที่ต้องอัปตามกฎ${skippedNote}` };
   }
   if (intent === "jobs_queue") {
     if (await env.SESSIONPORTAL.get(CARE_PAUSED_KEY)) return { error: "ระบบถูกหยุดอยู่ กด “เปิดการอัปเดต” ก่อน" };
@@ -306,19 +353,9 @@ function SiteRow({ site, now, activity, wake, oldestQueued, open, onToggle, chil
 }
 
 /** One short line saying why a job did not go through, taken from its log. */
-function jobReason(log: string | null): string {
-  const lines = (log ?? "").split(/\r?\n|\\n/).map((l) => l.replace(/^\d\d:\d\d:\d\d\s+/, "").replace(/&#8230;/g, "…").trim()).filter(Boolean);
-  const upgrader = lines.find((l) => l.startsWith("upgrader:"));
-  if (upgrader) {
-    const parts = upgrader.slice(9).split("|").map((x) => x.trim()).filter(Boolean);
-    return (parts[parts.length - 1] ?? "").slice(0, 160);
-  }
-  const hit = lines.find((l) => /เว็บพังหลังอัปเดต|เว็บมีปัญหาอยู่แล้ว|ไม่อัปเดต:|สำรองไฟล์.*ไม่สำเร็จ|ไม่ได้รับผล|ข้อผิดพลาด|อัปเดตไม่สำเร็จ|ไม่พบ|หยุดคิว|ปิดการแก้ไขไฟล์/.test(l));
-  return (hit ?? lines[lines.length - 1] ?? "").slice(0, 160);
-}
 
 export default function AdminSitesPage() {
-  const { sites, jobs, paused, now, wakes, reasons, canManage, unconnected, otherPlatforms } = useLoaderData<typeof loader>();
+  const { sites, jobs, paused, now, wakes, reasons, canManage, unconnected, otherPlatforms, autoConfig, autoRuns, aiEnabled } = useLoaderData<typeof loader>();
   const [searchParams] = useSearchParams();
   const initial = searchParams.get("filter") as Filter | null;
   const [filter, setFilter] = useState<Filter>(initial && FILTERS.includes(initial) ? initial : "all");
@@ -440,6 +477,13 @@ export default function AdminSitesPage() {
         </div>
       )}
 
+      {canManage && sites.length > 0 && (
+        <AutoUpdatePanel
+          config={autoConfig} runs={autoRuns} paused={paused} aiEnabled={aiEnabled}
+          optedIn={sites.filter((x) => x.auto_update === 1).length}
+        />
+      )}
+
       <UpdateBoard sites={sites} jobs={jobs} now={now} reasons={reasons} wakes={wakes} onOpen={(id) => { setFilter("all"); setQuery(""); setOpenId(id); }} />
 
       {sites.length === 0 ? (
@@ -496,6 +540,15 @@ export default function AdminSitesPage() {
                       open={openId === s.id}
                       onToggle={() => setOpenId(openId === s.id ? null : s.id)}
                     >
+                      {canManage && (
+                        <AutoSiteControls
+                          siteId={s.id} enabled={s.auto_update === 1} skip={parseSkip(s.auto_update_skip)} paused={paused}
+                          items={(s.inventory ? offeredUpdates(s.inventory) : []).map((u) => ({
+                            key: `${u.kind}:${u.slug}`, name: u.name,
+                            label: levelAllowed(autoConfig.level, u.level) ? ` ${u.to}` : ` ${u.to} · ${u.level} (เกินระดับที่ตั้ง)`,
+                          }))}
+                        />
+                      )}
                       <SiteCard
                         site={s} client={s.client} canManage={false}
                         canUpdate={canManage} paused={paused} jobs={jobs.filter((j) => j.site_id === s.id)} supportExpired={s.expired}

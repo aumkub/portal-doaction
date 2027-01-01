@@ -17,6 +17,8 @@ interface CloudflareEnv {
   SESSION_SECRET: string;
   /** Optional wake relay on a normal server (relay/wake-relay.mjs), for sites whose Cloudflare blocks Workers. */
   WAKE_RELAY_URL?: string;
+  /** Optional: Claude reads failed auto-update logs and suggests a fix. */
+  ANTHROPIC_API_KEY?: string;
   WAKE_RELAY_SECRET?: string;
   // File attachments bucket
   ATTACHMENTS: R2Bucket;
