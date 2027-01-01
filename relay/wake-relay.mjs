@@ -6,11 +6,15 @@
 // so it cannot be used as an open proxy. The site still verifies the portal's
 // own HMAC signature; the relay never sees a site secret.
 //
+// POST /tls {host} reads the certificate a public host serves on :443 and
+// returns its expiry (Workers cannot see TLS certificates). Nothing else.
+//
 // Run: RELAY_SECRET=... PORT=8787 node wake-relay.mjs   (Node 18+, no dependencies)
 import { createServer } from "node:http";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
+import { connect as tlsConnect } from "node:tls";
 
 const SECRET = process.env.RELAY_SECRET;
 const PORT = Number(process.env.PORT ?? 8787);
@@ -36,8 +40,23 @@ function send(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
+function readCert(host, address) {
+  return new Promise((resolve) => {
+    const sock = tlsConnect({ host: address, port: 443, servername: host, rejectUnauthorized: false, timeout: 10_000 }, () => {
+      const cert = sock.getPeerCertificate();
+      const out = cert && cert.valid_to
+        ? { valid_to: Math.floor(Date.parse(cert.valid_to) / 1000), authorized: sock.authorized, error: sock.authorized ? null : String(sock.authorizationError ?? "") }
+        : { error: "no_certificate" };
+      sock.end();
+      resolve(out);
+    });
+    sock.on("timeout", () => { sock.destroy(); resolve({ error: "timeout" }); });
+    sock.on("error", () => resolve({ error: "connect_failed" }));
+  });
+}
+
 createServer(async (req, res) => {
-  if (req.method !== "POST" || req.url !== "/wake") return send(res, 404, { error: "not_found" });
+  if (req.method !== "POST" || (req.url !== "/wake" && req.url !== "/tls")) return send(res, 404, { error: "not_found" });
   const chunks = [];
   let size = 0;
   for await (const c of req) {
@@ -57,6 +76,17 @@ createServer(async (req, res) => {
 
   let job;
   try { job = JSON.parse(raw.toString("utf8")); } catch { return send(res, 400, { error: "bad_json" }); }
+
+  if (req.url === "/tls") {
+    const host = String(job.host ?? "").toLowerCase();
+    if (!/^[a-z0-9.-]{1,253}$/.test(host) || isIP(host) || !host.includes(".")) return send(res, 400, { error: "host_not_allowed" });
+    let addrs;
+    try { addrs = await lookup(host, { all: true }); } catch { return send(res, 200, { error: "dns_failed" }); }
+    if (addrs.length === 0 || addrs.some((a) => isPrivate(a.address))) return send(res, 400, { error: "host_not_allowed" });
+    // Connect to the address we checked, so DNS cannot change between check and connect.
+    return send(res, 200, await readCert(host, addrs[0].address));
+  }
+
   let url;
   try { url = new URL(job.url); } catch { return send(res, 400, { error: "bad_url" }); }
   if (url.protocol !== "https:" || url.port || url.username || url.searchParams.get("rest_route") !== WAKE_ROUTE) {

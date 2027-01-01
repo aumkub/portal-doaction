@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { platformLabel } from "~/lib/platform";
 import { Form, Link, useActionData, useLoaderData, useNavigation, useRevalidator, useSearchParams } from "react-router";
 import { backupIssues } from "~/lib/agent/backup-health";
 import { pendingUpdates as offeredUpdates } from "~/lib/agent/update-level";
@@ -40,9 +41,16 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const now = Math.floor(Date.now() / 1000);
   const unconnectedP = env.DB.prepare(
     `SELECT c.id, c.company_name, c.website_url, c.kind, c.contract_end FROM clients c
-     WHERE c.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM sites s WHERE s.client_id = c.id AND s.revoked_at IS NULL)
+     WHERE c.deleted_at IS NULL AND c.platform = 'wordpress' AND NOT EXISTS (SELECT 1 FROM sites s WHERE s.client_id = c.id AND s.revoked_at IS NULL)
      ORDER BY c.kind DESC, c.company_name`
   ).all<{ id: string; company_name: string; website_url: string | null; kind: string; contract_end: string | null }>();
+  // Websites not on WordPress: no care plugin, only the hourly site check.
+  const otherP = env.DB.prepare(
+    `SELECT c.id, c.company_name, c.website_url, c.kind, c.platform, sc.http_status, sc.error, sc.checked_at, sc.ssl_expires_at, sc.domain_expires_at
+     FROM clients c LEFT JOIN site_checks sc ON sc.client_id = c.id
+     WHERE c.deleted_at IS NULL AND c.platform != 'wordpress'
+     ORDER BY c.company_name`
+  ).all<{ id: string; company_name: string; website_url: string | null; kind: string; platform: string; http_status: number | null; error: string | null; checked_at: number | null; ssl_expires_at: number | null; domain_expires_at: number | null }>();
   const [jobs, pausedRaw] = await Promise.all([
     db.listSiteJobs({ site_ids: sites.map((x) => x.id), since: now - 30 * 86400, limit: 300 }),
     env.SESSIONPORTAL.get(CARE_PAUSED_KEY),
@@ -62,13 +70,16 @@ export async function loader({ request, context }: Route.LoaderArgs) {
   const wakes = Object.fromEntries(await Promise.all(waiting.map(async (id) => [id, await lastWake(env, id)] as const)));
   // Clients and in-house records with no connected site yet (plugin not installed or paired).
   let unconnected = (await unconnectedP).results;
+  let otherPlatforms = (await otherP).results;
   if (user.role !== "admin") {
     const assigned = new Set((await db.listCoAdminClients(user.id)).map((a) => a.client_id));
     unconnected = unconnected.filter((c) => assigned.has(c.id));
+    otherPlatforms = otherPlatforms.filter((c) => assigned.has(c.id));
   }
   return {
     sites, jobs, paused, now, wakes, reasons, canManage: user.role === "admin",
     unconnected: unconnected.map((c) => ({ ...c, expired: clientSupportExpired(c) })),
+    otherPlatforms,
   };
 }
 
@@ -307,7 +318,7 @@ function jobReason(log: string | null): string {
 }
 
 export default function AdminSitesPage() {
-  const { sites, jobs, paused, now, wakes, reasons, canManage, unconnected } = useLoaderData<typeof loader>();
+  const { sites, jobs, paused, now, wakes, reasons, canManage, unconnected, otherPlatforms } = useLoaderData<typeof loader>();
   const [searchParams] = useSearchParams();
   const initial = searchParams.get("filter") as Filter | null;
   const [filter, setFilter] = useState<Filter>(initial && FILTERS.includes(initial) ? initial : "all");
@@ -499,6 +510,39 @@ export default function AdminSitesPage() {
             เชื่อมเว็บใหม่หรือตัดการเชื่อมต่อได้ที่หน้ารายละเอียดลูกค้า
           </p>
         </>
+      )}
+
+      {otherPlatforms.length > 0 && (
+        <section id="other-platforms" className="scroll-mt-4 overflow-hidden rounded-[20px] border border-line bg-white">
+          <div className="border-b border-line-soft px-5 py-3.5">
+            <p className="text-sm font-semibold text-ink">เว็บแพลตฟอร์มอื่น ({otherPlatforms.length})</p>
+            <p className="mt-0.5 text-xs text-muted-ink">ไม่ใช่ WordPress จึงไม่มีปลั๊กอินดูแล ระบบเช็กเว็บล่ม SSL และโดเมนให้ทุกชั่วโมง</p>
+          </div>
+          <ul className="divide-y divide-line-soft">
+            {otherPlatforms.map((c) => {
+              const up = c.http_status != null && c.http_status < 400;
+              const soon = [c.ssl_expires_at, c.domain_expires_at].filter((x): x is number => x != null).map((x) => Math.floor((x - now) / 86400));
+              const minDays = soon.length ? Math.min(...soon) : null;
+              return (
+                <li key={c.id}>
+                  <Link to={`/admin/clients/${c.id}?tab=sites`} className="flex items-center justify-between gap-3 px-5 py-3 hover:bg-paper/60">
+                    <span className="min-w-0">
+                      <span className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                        {c.checked_at != null && <span className={`h-2 w-2 shrink-0 rounded-full ${up ? "bg-emerald-500" : "bg-[#E0622A]"}`} />}
+                        <span className="truncate">{c.company_name}</span>
+                        <span className="shrink-0 rounded-full bg-paper px-1.5 text-[10px] font-semibold text-ink-soft">{platformLabel(c.platform)}</span>
+                      </span>
+                      <span className="block truncate text-xs text-muted-ink">{c.website_url?.replace(/^https?:\/\//, "").replace(/\/$/, "") || "ยังไม่ระบุเว็บไซต์"}</span>
+                    </span>
+                    <span className={`shrink-0 text-xs font-semibold ${c.checked_at != null && (!up || (minDays != null && minDays <= 14)) ? "text-[#B4541A]" : "text-ink-soft"}`}>
+                      {c.checked_at == null ? "ยังไม่ได้ตรวจ" : !up ? c.error ?? "ไม่ตอบ" : minDays != null && minDays <= 14 ? `SSL/โดเมน เหลือ ${minDays} วัน` : "ปกติ"}
+                    </span>
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
       )}
 
       {unconnected.length > 0 && (

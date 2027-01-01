@@ -1,4 +1,5 @@
 import { requireCoAdminOrAdmin } from "~/lib/auth.server";
+import { usesCarePlugin } from "~/lib/platform";
 import { listBackupProblems } from "~/lib/agent/jobs.server";
 import { isContractExpired, isInternal, needsMonthlyReport } from "~/lib/contract";
 import { createDB } from "~/lib/db.server";
@@ -171,7 +172,7 @@ export async function loader({ request, context }: any) {
     totalUpdates: siteSummaries.reduce((n, x) => n + x.updates, 0),
     majorSites: siteSummaries.filter((x) => x.majors > 0).length,
     backup: backupProblems.filter((b) => siteSummaries.some((x) => x.id === b.site_id)).length,
-    unconnected: allClients.filter((c) => inScope(c.id) && !isContractExpired(c.contract_end) && !connectedIds.has(c.id)).length,
+    unconnected: allClients.filter((c) => inScope(c.id) && usesCarePlugin(c) && !isContractExpired(c.contract_end) && !connectedIds.has(c.id)).length,
     top: siteSummaries.filter((x) => x.updates > 0).sort((a, b) => b.majors - a.majors || b.updates - a.updates).slice(0, 5),
   };
 

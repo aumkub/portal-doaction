@@ -1,4 +1,7 @@
 import { Form, redirect, useActionData, useSearchParams } from "react-router";
+import { PLATFORMS, parsePlatform, platformLabel, usesCarePlugin } from "~/lib/platform";
+import { SiteCheckCard, expiryText, type SiteCheckView } from "~/components/admin/site-check-card";
+import { checkClientSite } from "~/lib/site-checks.server";
 import type { FormEvent as ReactFormEvent } from "react";
 import { ConfirmButton } from "~/components/ui/confirm-button";
 import { CARE_PAUSED_KEY } from "~/lib/agent/jobs.server";
@@ -81,6 +84,9 @@ export async function loader({ request, params, context }: any) {
   const ssoLogP = env.DB.prepare(
     "SELECT l.wp_email, l.outcome, l.created_at, s.site_url FROM sso_logins l JOIN sites s ON s.id = l.site_id WHERE l.client_id = ? ORDER BY l.created_at DESC LIMIT 8"
   ).bind(client.id).all() as Promise<D1Result<{ wp_email: string; outcome: string; created_at: number; site_url: string }>>;
+  const siteCheckP = env.DB.prepare(
+    "SELECT url, checked_at, http_status, response_ms, error, ssl_expires_at, domain_expires_at FROM site_checks WHERE client_id = ?"
+  ).bind(client.id).first() as Promise<SiteCheckView | null>;
   const siteRows = await db.listSitesWithInventoryByClient(client.id);
   const sites: ConnectedSite[] = siteRows.map(({ secret_enc: _s, inventory_json, inventory_updated_at: _u, client_id: _c, ...row }) => {
     let inventory = null;
@@ -110,6 +116,8 @@ export async function loader({ request, params, context }: any) {
       updates: st.inventory ? st.inventory.plugins.filter((pl) => pl.update_version).length + st.inventory.themes.filter((th) => th.update_version).length + (st.inventory.core_update ? 1 : 0) : 0,
       backupIssues: backupIssues(st.inventory, nowS),
     })),
+    siteCheck: await siteCheckP,
+    carePlugin: usesCarePlugin(client),
   };
 
   return {
@@ -155,6 +163,17 @@ export async function action({ request, params, context }: any) {
     return { pairCode: { code, expires_at } };
   }
 
+  if (intent === "site_check_now") {
+    if (!client.website_url) return { errors: { site_check: ["ยังไม่ได้ระบุเว็บไซต์"] } };
+    try {
+      new URL(client.website_url);
+    } catch {
+      return { errors: { site_check: ["URL ไม่ถูกต้อง"] } };
+    }
+    await checkClientSite(env, { id: client.id, company_name: client.company_name, website_url: client.website_url }, { lookups: true, notify: false });
+    return redirect(`/admin/clients/${params.clientId}?tab=sites`);
+  }
+
   if (intent === "site_revoke") {
     const siteId = String(formData.get("site_id") ?? "");
     await db.revokeSite(siteId, client.id, Math.floor(Date.now() / 1000));
@@ -169,6 +188,7 @@ export async function action({ request, params, context }: any) {
     await db.updateClient(client.id, {
       company_name,
       website_url: website_url || null,
+      platform: parsePlatform(formData.get("platform")),
       notes: String(formData.get("notes") ?? "").trim() || null,
     });
     await db.updateUser(client.user_id, { name: company_name });
@@ -249,6 +269,7 @@ export async function action({ request, params, context }: any) {
     await db.updateClient(client.id, {
       company_name,
       website_url: website_url || null,
+      platform: parsePlatform(formData.get("platform")),
       package: pkg,
       contract_start: contract_start || null,
       contract_end: noContractEnd ? null : contract_end || null,
@@ -391,6 +412,8 @@ type Overview = {
   recentTickets: { id: string; title: string; status: string; updated_at: number }[];
   latestReport: { id: string; year: number; month: number; status: string } | null;
   sites: { host: string; online: boolean; updates: number; backupIssues: (keyof typeof BACKUP_ISSUE_LABEL)[] }[];
+  siteCheck: SiteCheckView | null;
+  carePlugin: boolean;
 };
 
 function StatCard({ label, value, hint, tone = "default", onClick }: {
@@ -428,6 +451,7 @@ function OverviewTab({ overview, client, internal, onTab }: {
         </div>
       )}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {overview.carePlugin ? (<>
         <StatCard
           label="เว็บไซต์ออนไลน์"
           value={overview.sites.length ? `${sitesOnline}/${overview.sites.length}` : "—"}
@@ -442,6 +466,30 @@ function OverviewTab({ overview, client, internal, onTab }: {
           tone={backupBad.length ? "warn" : overview.sites.length ? "ok" : "default"}
           onClick={() => onTab("sites")}
         />
+        </>) : (<>
+          <StatCard
+            label="เว็บไซต์"
+            value={!overview.siteCheck ? "—" : overview.siteCheck.http_status != null && overview.siteCheck.http_status < 400 ? "ปกติ" : "ไม่ตอบ"}
+            hint={overview.siteCheck?.response_ms != null ? `${overview.siteCheck.response_ms} ms` : overview.siteCheck?.error ?? "ยังไม่ได้ตรวจ"}
+            tone={!overview.siteCheck ? "default" : overview.siteCheck.http_status != null && overview.siteCheck.http_status < 400 ? "ok" : "warn"}
+            onClick={() => onTab("sites")}
+          />
+          <StatCard
+            label="SSL / โดเมน"
+            value={(() => {
+              const now = Math.floor(Date.now() / 1000);
+              const d = [overview.siteCheck?.ssl_expires_at, overview.siteCheck?.domain_expires_at].filter((x): x is number => x != null).map((x) => Math.floor((x - now) / 86400));
+              return d.length ? `${Math.min(...d)} วัน` : "—";
+            })()}
+            hint={overview.siteCheck ? `SSL ${expiryText(overview.siteCheck.ssl_expires_at, Math.floor(Date.now() / 1000)).text.split(" (")[0]}` : undefined}
+            tone={(() => {
+              const now = Math.floor(Date.now() / 1000);
+              const d = [overview.siteCheck?.ssl_expires_at, overview.siteCheck?.domain_expires_at].filter((x): x is number => x != null);
+              return d.some((x) => x - now < 14 * 86400) ? "warn" : d.length ? "ok" : "default";
+            })()}
+            onClick={() => onTab("sites")}
+          />
+        </>)}
         {!internal && (
           <StatCard
             label="Ticket ที่เปิดอยู่"
@@ -846,7 +894,17 @@ export default function AdminClientDetailPage({ loaderData }: any) {
         <OverviewTab overview={overview} client={client} internal={internal} onTab={(id) => setSearchParams({ tab: id })} />
       )}
 
-      {(activeTab === "sites" || actionData?.pairCode) && (
+      {activeTab === "sites" && (
+        <SiteCheckCard
+          check={overview.siteCheck}
+          websiteUrl={client.website_url}
+          platformLabel={platformLabel(client.platform)}
+          carePlugin={overview.carePlugin}
+          canCheck={!isViewOnly}
+        />
+      )}
+
+      {(activeTab === "sites" || actionData?.pairCode) && (overview.carePlugin || sites.length > 0) && (
         <ConnectedSitesSection
           sites={sites}
           canManage={isAdmin}
@@ -877,6 +935,13 @@ export default function AdminClientDetailPage({ loaderData }: any) {
                     <Label htmlFor="website_url">{t("admin_client_new_website")}</Label>
                     <Input id="website_url" name="website_url" type="url" defaultValue={client.website_url ?? ""} placeholder="https://example.com" disabled={isViewOnly} />
                     {errors?.website_url && <p className="text-[#B4541A] text-xs">{errors.website_url[0]}</p>}
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="platform">แพลตฟอร์มเว็บไซต์</Label>
+                    <NativeSelect id="platform" name="platform" defaultValue={client.platform ?? "wordpress"} disabled={isViewOnly}>
+                      {PLATFORMS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+                    </NativeSelect>
+                    {!isViewOnly && <p className="text-xs text-muted-ink">ปลั๊กอินดูแลเว็บ อัปเดต และ backup ใช้กับ WordPress เท่านั้น แพลตฟอร์มอื่นจะเช็กเว็บล่ม SSL และโดเมนให้ทุกวัน</p>}
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="notes">{t("admin_client_new_notes")}</Label>
@@ -915,12 +980,19 @@ export default function AdminClientDetailPage({ loaderData }: any) {
                     className={isViewOnly ? "bg-paper text-muted-ink" : ""} />
                   {errors?.company_name && <p className="text-[#B4541A] text-xs">{errors.company_name[0]}</p>}
                 </div>
-                <div className="space-y-1.5 sm:col-span-2">
+                <div className="space-y-1.5">
                   <Label htmlFor="website_url">{t("admin_client_new_website")}</Label>
                   <Input id="website_url" name="website_url" type="url" defaultValue={v.website_url}
                     placeholder="https://example.com" disabled={isViewOnly}
                     className={isViewOnly ? "bg-paper text-muted-ink" : ""} />
                   {errors?.website_url && <p className="text-[#B4541A] text-xs">{errors.website_url[0]}</p>}
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="platform">แพลตฟอร์มเว็บไซต์</Label>
+                  <NativeSelect id="platform" name="platform" defaultValue={client.platform ?? "wordpress"} disabled={isViewOnly}>
+                    {PLATFORMS.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+                  </NativeSelect>
+                  {!isViewOnly && <p className="text-xs text-muted-ink">ปลั๊กอินดูแลเว็บ อัปเดต และ backup ใช้กับ WordPress เท่านั้น แพลตฟอร์มอื่นจะเช็กเว็บล่ม SSL และโดเมนให้ทุกวัน</p>}
                 </div>
                 <div className="space-y-1.5 sm:col-span-2">
                   <Label htmlFor="cc_emails">CC Email <span className="text-muted-ink font-normal">(สูงสุด 5)</span></Label>

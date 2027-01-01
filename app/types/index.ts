@@ -46,6 +46,9 @@ export type ClientPackage = "basic" | "standard" | "premium";
 
 export type ClientKind = "client" | "internal";
 
+/** What the website is built on. Site care (plugin, updates, backups) is WordPress-only. */
+export type ClientPlatform = "wordpress" | "nextjs" | "static" | "shopify" | "wix" | "other";
+
 export interface Client {
   id: string;
   user_id: string;
@@ -58,6 +61,7 @@ export interface Client {
   notes: string | null;
   /** "internal" = our own / sister website: admin-only, no client login, emails or reports. */
   kind: ClientKind;
+  platform: ClientPlatform;
   /** 1 = the client may sign in from their wp-admin with one click (email must match). */
   sso_enabled: number;
   /** 1 = an admin suspended new tickets from this client. */
