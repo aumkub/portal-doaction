@@ -1,7 +1,8 @@
 import { requireCoAdminOrAdmin } from "~/lib/auth.server";
 import { usesCarePlugin } from "~/lib/platform";
 import { listBackupProblems } from "~/lib/agent/jobs.server";
-import { isContractExpired, isInternal, needsMonthlyReport } from "~/lib/contract";
+import { CONTRACT_SOON_DAYS, contractDaysLeft, isContractExpired, isInternal, needsMonthlyReport } from "~/lib/contract";
+import { ContractCountdown } from "~/components/admin/contract-countdown";
 import { createDB } from "~/lib/db.server";
 import { useT } from "~/lib/i18n";
 import { getMonthName } from "~/lib/utils";
@@ -176,7 +177,16 @@ export async function loader({ request, context }: any) {
     top: siteSummaries.filter((x) => x.updates > 0).sort((a, b) => b.majors - a.majors || b.updates - a.updates).slice(0, 5),
   };
 
+  // Contracts that ended in the last 30 days or end within the "soon" window:
+  // the ones someone should be renewing now. Ended first, then soonest.
+  const contracts = allClients
+    .filter((c) => inScope(c.id) && !isInternal(c))
+    .map((c) => ({ id: c.id, company_name: c.company_name, contract_end: c.contract_end, days: contractDaysLeft(c.contract_end) }))
+    .filter((c): c is typeof c & { days: number } => c.days !== null && c.days >= -30 && c.days <= CONTRACT_SOON_DAYS)
+    .sort((a, b) => a.days - b.days);
+
   return {
+    contracts,
     sites,
     careAlert: { silent: careAlert?.silent ?? 0, failed: careAlert?.failed ?? 0, backup: backupProblems.length },
     uptime,
@@ -415,6 +425,8 @@ export default function AdminOverviewPage({ loaderData }: any) {
         ))}
       </section>
 
+      <ContractsPanel contracts={data.contracts} lang={lang === "en" ? "en" : "th"} />
+
       <section className="grid gap-4 lg:grid-cols-2">
         {/* Waiting on team */}
         <div className="min-w-0 overflow-hidden rounded-[20px] border border-line bg-white">
@@ -594,6 +606,46 @@ function SitesSection({
             </li>
           ))}
         </ul>
+      )}
+    </section>
+  );
+}
+
+type ContractRow = { id: string; company_name: string; contract_end: string | null; days: number };
+
+/** Contracts that need renewing: ended in the last 30 days or ending soon. Hidden when there are none. */
+function ContractsPanel({ contracts, lang }: { contracts: ContractRow[]; lang: "th" | "en" }) {
+  if (contracts.length === 0) return null;
+  const th = lang !== "en";
+  const ended = contracts.filter((c) => c.days < 0).length;
+  const soon = contracts.length - ended;
+  return (
+    <section className="min-w-0 overflow-hidden rounded-[20px] border border-line bg-white">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line-soft px-5 py-[18px]">
+        <div className="min-w-0">
+          <h2 className="text-[16px] font-semibold text-ink">{th ? "สัญญาที่ต้องต่อ" : "Contracts to renew"}</h2>
+          <p className="mt-0.5 text-xs text-muted-ink">
+            {th
+              ? `ใกล้หมดใน ${CONTRACT_SOON_DAYS} วัน ${soon} ราย${ended ? ` · หมดแล้ว (30 วันล่าสุด) ${ended} ราย` : ""}`
+              : `Ending within ${CONTRACT_SOON_DAYS} days: ${soon}${ended ? ` · ended in the last 30 days: ${ended}` : ""}`}
+          </p>
+        </div>
+        <a href="/admin/clients?contract=expiring" className="inline-flex items-center gap-1 text-xs text-muted-ink hover:text-ink">
+          {th ? "ดูทั้งหมด" : "View all"} <FaArrowRight className="text-[9px]" />
+        </a>
+      </div>
+      <ul className="grid sm:grid-cols-2">
+        {contracts.slice(0, 10).map((c) => (
+          <li key={c.id} className="border-b border-[#F4F2EC] sm:odd:border-r">
+            <a href={`/admin/clients/${c.id}`} className="flex items-center justify-between gap-3 px-5 py-3 hover:bg-paper/60">
+              <span className="min-w-0 truncate text-sm font-semibold text-ink">{c.company_name}</span>
+              <ContractCountdown days={c.days} end={c.contract_end} lang={lang} />
+            </a>
+          </li>
+        ))}
+      </ul>
+      {contracts.length > 10 && (
+        <p className="px-5 py-3 text-xs text-muted-ink">{th ? `และอีก ${contracts.length - 10} ราย` : `and ${contracts.length - 10} more`}</p>
       )}
     </section>
   );

@@ -1,3 +1,4 @@
+import { keepSitesAlive } from "~/lib/agent/keepalive.server";
 import { createRequestHandler } from "react-router";
 import { runTicketReminder } from "~/lib/ticket-reminder.server";
 import { handleMcpRequest } from "~/lib/mcp/server.server";
@@ -61,6 +62,7 @@ export default {
     ctx.waitUntil(runSiteChecks(env));
     ctx.waitUntil(runScheduledAutoUpdates(env, ctx));
     ctx.waitUntil(followUpAutoUpdateRuns(env));
+    ctx.waitUntil(keepSitesAlive(env));
     const now = Math.floor(Date.now() / 1000);
     ctx.waitUntil(createDB(env.DB).failStaleSiteJobs(now - JOB_STALE_AFTER_S));
     ctx.waitUntil(createDB(env.DB).expireUnclaimedSiteJobs(now - 86400));
