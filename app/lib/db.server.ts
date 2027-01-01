@@ -1244,6 +1244,18 @@ export function createDB(d1: D1Database) {
       return (r.meta.changes ?? 0) > 0;
     },
 
+    /** Puts a claimed job back in the queue, not to start before `not_before`. */
+    async deferSiteJob(p: { id: string; site_id: string; not_before: number; log: string }): Promise<boolean> {
+      const r = await d1
+        .prepare(
+          `UPDATE site_jobs SET status = 'queued', started_at = NULL, not_before = ?, log = ?
+           WHERE id = ? AND site_id = ? AND status IN ('running', 'queued')`
+        )
+        .bind(p.not_before, p.log, p.id, p.site_id)
+        .run();
+      return (r.meta.changes ?? 0) > 0;
+    },
+
     async cancelSiteJob(id: string): Promise<void> {
       await d1.prepare("UPDATE site_jobs SET status = 'cancelled', finished_at = unixepoch() WHERE id = ? AND status = 'queued'").bind(id).run();
     },

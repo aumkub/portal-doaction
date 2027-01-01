@@ -362,6 +362,10 @@ async function handleJobsNext(request: Request, env: CloudflareEnv): Promise<Res
 
 const SELF_SLUG = "doaction-care/doaction-care.php";
 
+/** A site that misses its pre-update check is retried this many times, an hour apart, before its queue is stopped. */
+const DEFER_LIMIT = 3;
+const DEFER_DELAY_S = 3600;
+
 /**
  * Run order: our own plugin first, then plugins with each family together
  * (parent before add-ons), then themes, then core.
@@ -411,6 +415,20 @@ async function handleJobReport(request: Request, env: CloudflareEnv): Promise<Re
   const parsed = JobReportSchema.safeParse(parseBody(auth.raw));
   if (!parsed.success) return signedJson(auth.secret, 400, { error: "invalid_payload" });
   const now = Math.floor(Date.now() / 1000);
+  // Site didn't answer before the update and nothing was touched: try again in
+  // an hour. Only after several misses in a row is it treated as down.
+  if (parsed.data.deferred && parsed.data.status === "failed") {
+    const key = `care-defer:${parsed.data.job_id}`;
+    const misses = Number((await env.SESSIONPORTAL.get(key)) ?? "0") + 1;
+    if (misses < DEFER_LIMIT) {
+      await env.SESSIONPORTAL.put(key, String(misses), { expirationTtl: 86400 });
+      const deferred = await createDB(env.DB).deferSiteJob({
+        id: parsed.data.job_id, site_id: auth.site.id, not_before: now + DEFER_DELAY_S, log: parsed.data.log,
+      });
+      return signedJson(auth.secret, deferred ? 200 : 409, { ok: deferred });
+    }
+    await env.SESSIONPORTAL.delete(key);
+  }
   const ok = await createDB(env.DB).finishSiteJob({
     id: parsed.data.job_id, site_id: auth.site.id, status: parsed.data.status,
     result_version: parsed.data.result_version, log: parsed.data.log, now,
@@ -421,7 +439,7 @@ async function handleJobReport(request: Request, env: CloudflareEnv): Promise<Re
     await addJobToDraftReport(env, auth.site.client_id, now).catch((e) => console.error("[agent] report fill failed", e));
   }
   // Older plugins don't send site_broken; their logs carry the same markers.
-  const broken = parsed.data.site_broken || /!!! ย้อนกลับ|เว็บมีปัญหาอยู่แล้วก่อนอัปเดต/.test(parsed.data.log);
+  const broken = parsed.data.site_broken || parsed.data.deferred || /!!! ย้อนกลับ|เว็บมีปัญหาอยู่แล้วก่อนอัปเดต/.test(parsed.data.log);
   if (ok && broken) await haltBrokenSite(env, auth.site, parsed.data.log).catch((e) => console.error("[agent] halt failed", e));
   return signedJson(auth.secret, ok ? 200 : 409, { ok });
 }

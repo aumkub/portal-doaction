@@ -3,7 +3,7 @@
  * Plugin Name:       Do Action: Care
  * Plugin URI:        https://doaction.co.th
  * Description:       Connects this site to the do action client portal: reports versions and available updates, runs updates the do action team starts (with checks and automatic rollback), and shows a care summary on the dashboard.
- * Version:           0.5.7
+ * Version:           0.5.8
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            do action
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'DOACTION_CARE_VERSION', '0.5.7' );
+define( 'DOACTION_CARE_VERSION', '0.5.8' );
 define( 'DOACTION_CARE_FILE', __FILE__ );
 if ( ! defined( 'DOACTION_CARE_PORTAL' ) ) {
 	define( 'DOACTION_CARE_PORTAL', 'https://portal.doaction.co.th' );
@@ -160,6 +160,11 @@ add_action(
 		}
 		nocache_headers();
 		header( 'Content-Type: text/plain; charset=utf-8' );
+		header( 'X-DoAction-Care-OK: ' . $token );
+		// Leave no output buffer (minify / cache plugins) between us and the client.
+		while ( ob_get_level() > 0 ) {
+			ob_end_clean();
+		}
 		echo 'DOACTION_CARE_OK:' . esc_html( $token );
 		exit;
 	},
